@@ -1,4 +1,5 @@
 #include "Out.h"
+#include "Records.h"
 #include "Text.h"
 
 namespace probe
@@ -14,17 +15,15 @@ namespace probe
 		std::filesystem::path    g_path;
 		std::filesystem::path    g_startupPath;
 		std::atomic_bool         g_armed{ false };
-		bool                     g_prepared = false;  // writer thread only
-		std::size_t              g_mirrored = 0;      // writer thread only: queued lines already in the startup file
+		bool                     g_folderMade = false;     // writer thread only
+		std::size_t              g_mirrored = 0;           // writer thread only: queued lines already in the startup file
 		bool                     g_startupOpened = false;  // writer thread only
 		constexpr std::size_t    kMaxBacklog = 200'000;
 		// Lines held in memory while no game has started (main menu). Past this the file is opened anyway.
 		constexpr std::size_t    kMaxPending = 20'000;
-		// Old record files: keep the newest kKeepFiles (including this run's), but never delete one written
-		// within kKeepRecent, so a burst of short launches cannot push out a play session not yet handed over.
+		// Clean-up of archived records (see Records.h): how many of the newest stay, and how many go per launch.
 		constexpr std::size_t    kKeepFiles = 50;
-		constexpr auto           kKeepRecent = std::chrono::hours{ 72 };
-		constexpr std::wstring_view kFilePrefix = L"TulliusNovelistProbe-";
+		constexpr std::size_t    kMaxRemovals = 20;
 		std::uint64_t            g_openFailures = 0;  // writer thread only
 		std::uint64_t            g_droppedLines = 0;  // writer thread only
 
@@ -35,52 +34,21 @@ namespace probe
 			return v.QuadPart;
 		}
 
-		bool IsRecordFile(const std::filesystem::path& a_path)
+		// Runs once on a thread of its own when a game starts: comparing records with their archived
+		// copies takes a moment, and the writer must keep writing while a save loads. An exception that
+		// left the thread would end the game, so the clean-up is simply given up on one.
+		void CleanUpRecords() noexcept
 		{
-			return a_path.extension() == L".jsonl" && a_path.filename().wstring().starts_with(kFilePrefix);
-		}
-
-		// Runs once on the writer thread, right before this run's file is first written.
-		// Only touches files of this probe inside its own folder; subfolders are left alone.
-		void PrepareFolder()
-		{
-			const auto dir = g_path.parent_path();
-			std::error_code dirEc;
-			std::filesystem::create_directories(dir, dirEc);
-
-			std::vector<std::filesystem::path> old;
-			std::error_code                    listEc;
-			for (std::filesystem::directory_iterator it(dir, listEc), end; !listEc && it != end; it.increment(listEc)) {
-				std::error_code fe;
-				if (it->is_regular_file(fe) && IsRecordFile(it->path()) && it->path() != g_path) {
-					old.push_back(it->path());
-				}
+			try {
+				const auto result = records::CleanUp(g_path, kKeepFiles, kMaxRemovals);
+				Line("probe.files")
+					.flag("listOk", result.listOk)
+					.num("previousFiles", result.previousFiles)
+					.num("removed", result.removed)
+					.num("removeFailed", result.removeFailed)
+					.emit();
+			} catch (...) {
 			}
-			// File names carry the launch time, so name order is age order.
-			std::sort(old.begin(), old.end(), [](const auto& a, const auto& b) { return a.filename() > b.filename(); });
-
-			const auto    now = std::filesystem::file_time_type::clock::now();
-			std::uint64_t removed = 0;
-			std::uint64_t failed = 0;
-			for (std::size_t i = kKeepFiles - 1; i < old.size(); ++i) {
-				std::error_code fe;
-				const auto      written = std::filesystem::last_write_time(old[i], fe);
-				if (fe || now - written < kKeepRecent) {
-					continue;
-				}
-				if (std::filesystem::remove(old[i], fe) && !fe) {
-					++removed;
-				} else {
-					++failed;
-				}
-			}
-			Line("probe.files")
-				.flag("folderOk", !dirEc)
-				.flag("listOk", !listEc)
-				.num("previousFiles", static_cast<std::uint64_t>(old.size()))
-				.num("removed", removed)
-				.num("removeFailed", failed)
-				.emit();
 		}
 
 		// Runs on the writer thread while no game has started. The lines held in memory are also kept
@@ -130,9 +98,10 @@ namespace probe
 						continue;
 					}
 				}
-				if (!g_prepared) {
-					g_prepared = true;
-					PrepareFolder();
+				if (!g_folderMade) {
+					std::error_code ec;
+					std::filesystem::create_directories(g_path.parent_path(), ec);
+					g_folderMade = !ec;
 				}
 				{
 					std::scoped_lock lock(g_queueLock);
@@ -293,6 +262,11 @@ namespace probe
 		{
 			if (!g_armed.exchange(true)) {
 				g_flushSoon.store(true);
+				try {
+					std::thread(CleanUpRecords).detach();
+				} catch (...) {
+					// No thread to be had: the next launch cleans up.
+				}
 			}
 		}
 
