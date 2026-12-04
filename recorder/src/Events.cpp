@@ -1,0 +1,591 @@
+#include "GameData.h"
+#include "Text.h"
+
+#include <algorithm>
+#include <cstring>
+#include <set>
+#include <unordered_set>
+
+namespace recorder::plugin
+{
+	namespace
+	{
+		using Ctrl = RE::BSEventNotifyControl;
+		using namespace std::chrono_literals;
+
+		template <class E, Metric M, auto Handler>
+		class Sink final : public RE::BSTEventSink<E>
+		{
+		public:
+			Ctrl ProcessEvent(const E* a_event, RE::BSTEventSource<E>*) noexcept override
+			{
+				if (auto* recorder = ActiveRecorder(); recorder && a_event) {
+					Timing time(*recorder, M);
+					try {
+						const auto observed = recorder->Observe();
+						if (observed.active || std::is_same_v<E, RE::MenuOpenCloseEvent>) {
+							Handler(*recorder, observed, *a_event);
+						}
+					} catch (...) {
+						CallbackError();
+					}
+				}
+				return Ctrl::kContinue;
+			}
+		};
+
+		template <class E, Metric M, auto Handler, class Source>
+		void Add(Source* a_source)
+		{
+			if (a_source) {
+				static Sink<E, M, Handler> sink;
+				if constexpr (requires { a_source->template AddEventSink<E>(&sink); }) {
+					a_source->template AddEventSink<E>(&sink);
+				} else {
+					a_source->AddEventSink(&sink);
+				}
+			} else {
+				CallbackError();
+			}
+		}
+
+		std::optional<std::uint64_t> Emit(Recorder& a_recorder, const Observation& a_observed,
+			Kind a_kind, Class a_class, Object a_body)
+		{
+			return a_recorder.RecordEvent(a_observed.epoch, { a_kind, a_class, GameDays(), a_body.Finish() });
+		}
+
+		std::mutex g_teammatesMutex;
+		// Game tasks and sinks can still be active during DLL teardown.
+		auto& g_teammates = *new std::set<RE::FormID>;
+		Id g_teammateRun;
+		std::uint64_t g_teammateEpoch{};
+
+		bool NoteTeammate(const Observation& a_observed, const RE::Actor* a_actor)
+		{
+			if (!a_actor || a_actor == RE::PlayerCharacter::GetSingleton() || !a_actor->IsPlayerTeammate()) {
+				return false;
+			}
+			const auto id = a_actor->GetFormID();
+			std::lock_guard lock(g_teammatesMutex);
+			if (a_observed.epoch >= g_teammateEpoch) {
+				g_teammateEpoch = a_observed.epoch;
+				if (g_teammateRun != a_observed.run) {
+					g_teammateRun = a_observed.run;
+					g_teammates.clear();
+				}
+				g_teammates.insert(id);
+			}
+			return true;
+		}
+
+		bool PlayerSide(const Observation& a_observed, const RE::Actor* a_actor)
+		{
+			return (a_actor && a_actor == RE::PlayerCharacter::GetSingleton()) || NoteTeammate(a_observed, a_actor);
+		}
+
+		std::vector<RE::FormID> KnownTeammates(Id a_run)
+		{
+			std::lock_guard lock(g_teammatesMutex);
+			if (g_teammateRun != a_run) {
+				return {};
+			}
+			return { g_teammates.begin(), g_teammates.end() };
+		}
+
+		std::mutex g_questsMutex;
+		auto& g_seenObjectives = *new std::unordered_set<RE::FormID>;
+		Id g_questRun;
+		std::uint64_t g_questEpoch{};
+
+		bool QuestVisible(const Observation& a_observed, const RE::TESQuest& a_quest, bool a_displayed = false)
+		{
+			if (!a_displayed && a_quest.GetType() != RE::QUEST_DATA::Type::kNone) {
+				return true;
+			}
+			std::lock_guard lock(g_questsMutex);
+			if (a_observed.epoch < g_questEpoch) {
+				return false;
+			}
+			g_questEpoch = a_observed.epoch;
+			if (g_questRun != a_observed.run) {
+				g_questRun = a_observed.run;
+				g_seenObjectives.clear();
+			}
+			const auto id = a_quest.GetFormID();
+			if (a_displayed) {
+				g_seenObjectives.insert(id);
+			}
+			return g_seenObjectives.contains(id);
+		}
+
+		Object QuestBody(const RE::TESQuest* a_quest, std::uint32_t a_instance, const void* a_raw = nullptr)
+		{
+			Object body;
+			body.Form("quest", a_quest, a_raw);
+			if (a_quest) {
+				body.Number("instance", a_instance);
+			}
+			return body;
+		}
+
+		void QuestStartStop(Recorder& a_recorder, const Observation& a_observed, const RE::TESQuestStartStopEvent& e)
+		{
+			const auto* quest = RE::TESForm::LookupByID<RE::TESQuest>(e.formID);
+			if (quest && !QuestVisible(a_observed, *quest)) {
+				return;
+			}
+			auto body = QuestBody(quest, quest ? quest->currentInstanceID : 0);
+			if (!quest) {
+				body.Number("questId", e.formID);
+			}
+			body.Text("source", "startStop").Flag("started", e.started).Flag("failed", e.failed);
+			Emit(a_recorder, a_observed, Kind::questState, Class::critical, std::move(body));
+		}
+
+		void QuestStatus(Recorder& a_recorder, const Observation& a_observed, const RE::QuestStatus::Event& e)
+		{
+			const auto* quest = Checked<RE::TESQuest>(e.quest);
+			if (quest && !QuestVisible(a_observed, *quest)) {
+				return;
+			}
+			auto body = QuestBody(quest, quest ? quest->currentInstanceID : 0, e.quest);
+			body.Text("source", "status").Number("status", static_cast<int>(e.status));
+			Emit(a_recorder, a_observed, Kind::questState, Class::critical, std::move(body));
+		}
+
+		void QuestStage(Recorder& a_recorder, const Observation& a_observed, const RE::TESQuestStageEvent& e)
+		{
+			const auto* quest = RE::TESForm::LookupByID<RE::TESQuest>(e.formID);
+			if (quest && !QuestVisible(a_observed, *quest)) {
+				return;
+			}
+			const auto instance = quest ? quest->currentInstanceID : 0;
+			auto body = QuestBody(quest, instance);
+			if (!quest) {
+				body.Number("questId", e.formID);
+			}
+			body.Number("stage", e.stage).Number("item", e.itemIndex);
+			Emit(a_recorder, a_observed, Kind::questStage, Class::critical, std::move(body));
+		}
+
+		bool Displayed(RE::QUEST_OBJECTIVE_STATE a_state)
+		{
+			using State = RE::QUEST_OBJECTIVE_STATE;
+			return a_state == State::kDisplayed || a_state == State::kCompletedDisplayed ||
+				a_state == State::kFailedDisplayed;
+		}
+
+		void Objective(Recorder& a_recorder, const Observation& a_observed, const RE::ObjectiveState::Event& e)
+		{
+			std::array<std::byte, sizeof(RE::BGSQuestObjective)> bytes;
+			const RE::TESQuest* quest = nullptr;
+			std::uint32_t instance = 0;
+			Object body;
+			if (probe::text::CopyExact(e.objective, bytes.data(), bytes.size())) {
+				const RE::TESQuest* rawQuest = nullptr;
+				const char* rawText = nullptr;
+				std::uint16_t index = 0;
+				std::memcpy(&rawQuest, bytes.data() + offsetof(RE::BGSQuestObjective, ownerQuest), sizeof(rawQuest));
+				std::memcpy(&rawText, bytes.data() + offsetof(RE::BGSQuestObjective, displayText), sizeof(rawText));
+				std::memcpy(&index, bytes.data() + offsetof(RE::BGSQuestObjective, index), sizeof(index));
+				quest = Checked<RE::TESQuest>(rawQuest);
+				instance = quest ? quest->currentInstanceID : 0;
+				body = QuestBody(quest, instance, rawQuest);
+				body.Number("index", index).Text("text", CopyText(rawText, 8192));
+				if (quest && (Displayed(e.oldState) || Displayed(e.newState))) {
+					QuestVisible(a_observed, *quest, true);
+				}
+			} else {
+				body.RawPointer("objective", e.objective);
+			}
+			body.Number("old", static_cast<int>(e.oldState)).Number("new", static_cast<int>(e.newState));
+			Emit(a_recorder, a_observed, Kind::questObjective, Class::critical, std::move(body));
+		}
+
+		struct PlayerPlace
+		{
+			const RE::TESObjectCELL* cell;
+			const RE::TESWorldSpace* worldspace;
+		};
+
+		PlayerPlace Place(Object& a_body, RE::PlayerCharacter& a_player)
+		{
+			const auto* cell = a_player.GetParentCell();
+			const auto* worldspace = a_player.GetWorldspace();
+			a_body.Form("location", a_player.GetCurrentLocation()).Form("cell", cell).Form("worldspace", worldspace);
+			if (cell) {
+				a_body.Flag("interior", cell->IsInteriorCell());
+			}
+			return { cell, worldspace };
+		}
+
+		void Location(Recorder& a_recorder, const Observation& a_observed, const RE::TESActorLocationChangeEvent& e)
+		{
+			auto* player = RE::PlayerCharacter::GetSingleton();
+			const auto* actor = Checked<RE::Actor>(e.actor.get());
+			if (actor != player) {
+				NoteTeammate(a_observed, actor);
+				return;
+			}
+			if (!player || e.oldLoc == e.newLoc) {
+				return;
+			}
+			Object body;
+			body.Form("old", Checked<RE::BGSLocation>(e.oldLoc), e.oldLoc)
+				.Form("new", Checked<RE::BGSLocation>(e.newLoc), e.newLoc)
+				.Form("cell", player->GetParentCell()).Form("worldspace", player->GetWorldspace());
+			Emit(a_recorder, a_observed, Kind::location, Class::critical, std::move(body));
+		}
+
+		void Discovered(Recorder& a_recorder, const Observation& a_observed, const RE::LocationDiscovery::Event& e)
+		{
+			const char* rawName = nullptr;
+			std::string name;
+			if (e.mapMarkerData && probe::text::CopyExact(&e.mapMarkerData->locationName.fullName,
+				&rawName, sizeof(rawName))) {
+				name = CopyText(rawName);
+			}
+			Object body;
+			if (name.empty()) {
+				body.Text("mapMarkerDataRaw", RawValue(reinterpret_cast<std::uintptr_t>(e.mapMarkerData)));
+			} else {
+				body.Text("name", name);
+			}
+			body.Text("worldspaceId", CopyText(e.worldspaceID));
+			Emit(a_recorder, a_observed, Kind::discovered, Class::critical, std::move(body));
+		}
+
+		void Cleared(Recorder& a_recorder, const Observation& a_observed, const RE::LocationCleared::Event&)
+		{
+			Object body;
+			if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+				Place(body, *player);
+			}
+			body.Text("source", "currentLocation").Text("confidence", "inferred");
+			Emit(a_recorder, a_observed, Kind::cleared, Class::critical, std::move(body));
+		}
+
+		auto& g_cells = *new CellHistory;
+
+		CellPosition Position(const RE::TESObjectCELL& a_cell, const RE::TESWorldSpace* a_worldspace)
+		{
+			const auto interior = a_cell.IsInteriorCell();
+			const RE::TESForm* space = interior ? static_cast<const RE::TESForm*>(&a_cell) :
+				static_cast<const RE::TESForm*>(a_worldspace);
+			return { interior, space ? space->GetFormID() : 0 };
+		}
+
+		void Cell(Recorder& a_recorder, const Observation& a_observed, RE::PlayerCharacter& a_player)
+		{
+			const auto* cell = a_player.GetParentCell();
+			if (!cell) {
+				return;
+			}
+			const auto* worldspace = a_player.GetWorldspace();
+			const auto position = Position(*cell, worldspace);
+			if (!g_cells.Changed(a_observed, position)) {
+				return;
+			}
+			Object body;
+			body.Form("cell", cell).Flag("interior", position.interior).Form("worldspace", worldspace)
+				.Form("location", a_player.GetCurrentLocation());
+			if (Emit(a_recorder, a_observed, Kind::cell, Class::critical, std::move(body))) {
+				g_cells.Recorded(a_observed, position);
+			}
+		}
+
+		void Death(Recorder& a_recorder, const Observation& a_observed, const RE::TESDeathEvent& e)
+		{
+			if (!e.dead) {
+				return;
+			}
+			const auto* dying = Checked<RE::Actor>(e.actorDying.get());
+			const auto* killerForm = LiveForm(e.actorKiller.get());
+			const auto* killer = killerForm ? killerForm->AsReference() : nullptr;
+			const auto* killerActor = killer ? killer->As<RE::Actor>() : nullptr;
+			const auto* base = dying ? dying->GetActorBase() : nullptr;
+			const auto unique = base && base->IsUnique();
+			const auto dyingSide = PlayerSide(a_observed, dying);
+			const auto killerSide = PlayerSide(a_observed, killerActor);
+			const auto playerSide = dyingSide || killerSide;
+			Object body;
+			body.Form("dying", dying, e.actorDying.get()).Form("killer", killer, e.actorKiller.get())
+				.Flag("unique", unique).Flag("playerSide", playerSide);
+			Emit(a_recorder, a_observed, Kind::death, unique || playerSide ? Class::critical : Class::normal,
+				std::move(body));
+		}
+
+		void Bleedout(Recorder& a_recorder, const Observation& a_observed, const RE::TESEnterBleedoutEvent& e)
+		{
+			const auto* actor = Checked<RE::Actor>(e.actor.get());
+			if (PlayerSide(a_observed, actor)) {
+				Object body;
+				body.Form("actor", actor);
+				Emit(a_recorder, a_observed, Kind::bleedout, Class::critical, std::move(body));
+			}
+		}
+
+		void Level(Recorder& a_recorder, const Observation& a_observed, const RE::LevelIncrease::Event& e)
+		{
+			Object body;
+			body.Number("level", e.newLevel);
+			Emit(a_recorder, a_observed, Kind::level, Class::critical, std::move(body));
+		}
+
+		void Skill(Recorder& a_recorder, const Observation& a_observed, const RE::SkillIncrease::Event& e)
+		{
+			Object body;
+			body.Number("skill", static_cast<int>(e.actorValue));
+			if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+				body.Number("value", player->AsActorValueOwner()->GetBaseActorValue(e.actorValue));
+			}
+			Emit(a_recorder, a_observed, Kind::skill, Class::low, std::move(body));
+		}
+
+		void Soul(Recorder& a_recorder, const Observation& a_observed, const RE::DragonSoulsGained::Event& e)
+		{
+			Object body;
+			body.Number("souls", e.souls);
+			Emit(a_recorder, a_observed, Kind::soul, Class::critical, std::move(body));
+		}
+
+		void Book(Recorder& a_recorder, const Observation& a_observed, const RE::BooksRead::Event& e)
+		{
+			Object body;
+			body.Form("book", Checked<RE::TESObjectBOOK>(e.book), e.book).Flag("skillBook", e.skillBook);
+			Emit(a_recorder, a_observed, Kind::book, Class::critical, std::move(body));
+		}
+
+		void Spell(Recorder& a_recorder, const Observation& a_observed, const RE::SpellsLearned::Event& e)
+		{
+			Object body;
+			// The first slot in AE has contained integers and the player address.
+			body.Text("raw", RawValue(reinterpret_cast<std::uintptr_t>(e.spell)));
+			Emit(a_recorder, a_observed, Kind::spell, Class::critical, std::move(body));
+		}
+
+		void Combat(Recorder& a_recorder, const Observation& a_observed, const RE::TESCombatEvent& e)
+		{
+			const auto* actor = Checked<RE::Actor>(e.actor.get());
+			const auto* target = Checked<RE::Actor>(e.targetActor.get());
+			const auto actorSide = PlayerSide(a_observed, actor);
+			const auto targetSide = PlayerSide(a_observed, target);
+			if (actorSide || targetSide) {
+				Object body;
+				body.Form("actor", actor, e.actor.get()).Form("target", target, e.targetActor.get())
+					.Number("state", static_cast<int>(e.newState.get()));
+				Emit(a_recorder, a_observed, Kind::combat, Class::normal, std::move(body));
+			}
+		}
+
+		void Container(Recorder& a_recorder, const Observation& a_observed, const RE::TESContainerChangedEvent& e)
+		{
+			const auto* player = RE::PlayerCharacter::GetSingleton();
+			if (!player || (e.oldContainer != player->GetFormID() && e.newContainer != player->GetFormID())) {
+				return;
+			}
+			Object body;
+			body.Number("count", e.itemCount);
+			const auto* item = RE::TESForm::LookupByID(e.baseObj);
+			if (item && item->IsBoundObject()) {
+				body.Form("item", item);
+			} else if (e.baseObj) {
+				body.Number("itemId", e.baseObj);
+			}
+			for (const auto& [key, id] : { std::pair{ "from", e.oldContainer }, { "to", e.newContainer } }) {
+				if (const auto* form = RE::TESForm::LookupByID(id); form && form->AsReference()) {
+					NoteTeammate(a_observed, form->As<RE::Actor>());
+					body.Form(key, form);
+				} else if (id) {
+					body.Number(std::string(key) + "Id", id);
+				}
+			}
+			Emit(a_recorder, a_observed, Kind::item, Class::normal, std::move(body));
+		}
+
+		void Craft(Recorder& a_recorder, const Observation& a_observed, const RE::ItemCrafted::Event& e)
+		{
+			const auto* item = LiveForm(e.item);
+			Object body;
+			body.Form("item", item && item->IsBoundObject() ? item : nullptr, e.item)
+				.Flag("f08", e.unk08).Flag("f09", e.unk09).Flag("f0a", e.unk0A);
+			if (auto* player = RE::PlayerCharacter::GetSingleton()) {
+				if (const auto furniture = player->GetOccupiedFurniture().get()) {
+					const auto* ref = Checked<RE::TESObjectREFR>(furniture.get());
+					body.Form("furniture", ref, furniture.get());
+				}
+			}
+			Emit(a_recorder, a_observed, Kind::craft, Class::normal, std::move(body));
+		}
+
+		template <class E>
+		void Rest(Recorder& a_recorder, const Observation& a_observed, const E& e)
+		{
+			Object body;
+			body.Text("mode", std::is_same_v<E, RE::TESSleepStopEvent> ? "sleep" : "wait")
+				.Flag("interrupted", e.interrupted);
+			Emit(a_recorder, a_observed, Kind::rest, Class::normal, std::move(body));
+		}
+
+		void Baseline(Recorder& a_recorder, RE::PlayerCharacter& a_player, const Observation& a_observed);
+
+		MenuState g_menus;
+
+		void Menu(Recorder& a_recorder, const Observation& a_observed, const RE::MenuOpenCloseEvent& e)
+		{
+			constexpr std::array names{
+				RE::MapMenu::MENU_NAME, RE::LoadingMenu::MENU_NAME, RE::DialogueMenu::MENU_NAME,
+				RE::BarterMenu::MENU_NAME, RE::ContainerMenu::MENU_NAME, RE::CraftingMenu::MENU_NAME,
+				RE::LockpickingMenu::MENU_NAME, RE::SleepWaitMenu::MENU_NAME, RE::Console::MENU_NAME,
+				RE::GiftMenu::MENU_NAME
+			};
+			const auto name = CopyText(e.menuName, 128);
+			if (name == RE::MainMenu::MENU_NAME) {
+				g_menus.Set(WorldMenu::main, e.opening);
+			} else if (name == RE::LoadingMenu::MENU_NAME) {
+				g_menus.Set(WorldMenu::loading, e.opening);
+			}
+			if (!a_observed.active) {
+				return;
+			}
+			if (name == RE::RaceSexMenu::MENU_NAME && !e.opening &&
+				a_recorder.CharacterMenuClosed(a_observed.epoch)) {
+				const auto current = a_recorder.Observe();
+				if (current.active && current.epoch == a_observed.epoch && !current.baseline) {
+					if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->Is3DLoaded()) {
+						Baseline(a_recorder, *player, current);
+					}
+				}
+				return;
+			}
+			if (std::ranges::find(names, name) != names.end()) {
+				Object body;
+				body.Text("name", name).Flag("opening", e.opening);
+				Emit(a_recorder, a_observed, Kind::menu, Class::low, std::move(body));
+			}
+		}
+
+		void Baseline(Recorder& a_recorder, RE::PlayerCharacter& a_player, const Observation& a_observed)
+		{
+			Object body;
+			body.Text("name", CopyText(a_player.GetName())).Form("race", a_player.GetRace())
+				.Number("level", a_player.GetLevel());
+			if (const auto* base = a_player.GetActorBase()) {
+				body.Number("sex", static_cast<int>(base->GetSex()));
+			}
+			const auto [cell, worldspace] = Place(body, a_player);
+			const auto days = GameDays();
+			if (!a_recorder.RecordEvent(a_observed.epoch, { Kind::baseline, Class::critical, days, body.Finish() },
+				a_observed.baselinePhase)) {
+				return;
+			}
+			if (cell) {
+				g_cells.Recorded(a_observed, Position(*cell, worldspace), true);
+			}
+
+			if (a_observed.existingSaveWithoutRecord) {
+				if (auto* forms = RE::TESDataHandler::GetSingleton()) {
+					auto completed = forms->GetFormArray<RE::TESQuest>() |
+						std::views::filter([](const auto* a_quest) { return a_quest && a_quest->IsCompleted(); }) |
+						std::views::transform([](const auto* a_quest) { return Entity(*a_quest); });
+					a_recorder.RecordCompletedQuests(a_observed.epoch, days, completed);
+				}
+			}
+		}
+
+		struct PartyState
+		{
+			Id run;
+			Clock::time_point next;
+			std::vector<RE::FormID> current;
+			std::vector<RE::FormID> departed;
+		};
+
+		auto& g_party = *new PartyState{};
+
+		void Party(Recorder& a_recorder, const Observation& a_observed)
+		{
+			std::vector<RE::FormID> current;
+			std::vector<RE::FormID> departed;
+			std::string currentJson = "[";
+			std::string departedJson = "[";
+			for (const auto id : KnownTeammates(a_observed.run)) {
+				const RE::NiPointer<RE::Actor> actor(RE::TESForm::LookupByID<RE::Actor>(id));
+				if (!actor) {
+					continue;
+				}
+				const bool teammate = actor->IsPlayerTeammate();
+				if (!teammate && !actor->Is3DLoaded()) {
+					continue;
+				}
+				auto& ids = teammate ? current : departed;
+				auto& json = teammate ? currentJson : departedJson;
+				if (!ids.empty()) {
+					json += ',';
+				}
+				ids.push_back(id);
+				json += Entity(*actor);
+			}
+			if (current == g_party.current && departed == g_party.departed) {
+				return;
+			}
+			Object body;
+			body.Raw("current", currentJson += ']').Raw("loadedFormer", departedJson += ']');
+			if (Emit(a_recorder, a_observed, Kind::party, Class::normal, std::move(body))) {
+				g_party.current = std::move(current);
+				g_party.departed = std::move(departed);
+			}
+		}
+	}
+
+	MenuSnapshot ObserveMenus()
+	{
+		return g_menus.Observe();
+	}
+
+	void Poll(Recorder& a_recorder, RE::PlayerCharacter& a_player, const Observation& a_observed)
+	{
+		if (!a_observed.baseline) {
+			Baseline(a_recorder, a_player, a_observed);
+		}
+		{
+			Timing time(a_recorder, Metric::cell);
+			Cell(a_recorder, a_observed, a_player);
+		}
+		if (g_party.run != a_observed.run) {
+			g_party = {};
+			g_party.run = a_observed.run;
+		}
+		const auto now = Clock::now();
+		if (now >= g_party.next) {
+			g_party.next = now + 10s;
+			Party(a_recorder, a_observed);
+		}
+	}
+
+	void RegisterEvents()
+	{
+		auto* holder = RE::ScriptEventSourceHolder::GetSingleton();
+		Add<RE::TESQuestStartStopEvent, Metric::questStartStop, QuestStartStop>(holder);
+		Add<RE::TESQuestStageEvent, Metric::questStage, QuestStage>(holder);
+		Add<RE::TESActorLocationChangeEvent, Metric::location, Location>(holder);
+		Add<RE::TESDeathEvent, Metric::death, Death>(holder);
+		Add<RE::TESEnterBleedoutEvent, Metric::bleedout, Bleedout>(holder);
+		Add<RE::TESCombatEvent, Metric::combat, Combat>(holder);
+		Add<RE::TESContainerChangedEvent, Metric::item, Container>(holder);
+		Add<RE::TESSleepStopEvent, Metric::sleep, Rest<RE::TESSleepStopEvent>>(holder);
+		Add<RE::TESWaitStopEvent, Metric::wait, Rest<RE::TESWaitStopEvent>>(holder);
+		Add<RE::QuestStatus::Event, Metric::questStatus, QuestStatus>(RE::QuestStatus::GetEventSource());
+		Add<RE::ObjectiveState::Event, Metric::objective, Objective>(RE::ObjectiveState::GetEventSource());
+		Add<RE::LocationDiscovery::Event, Metric::discovered, Discovered>(RE::LocationDiscovery::GetEventSource());
+		Add<RE::LocationCleared::Event, Metric::cleared, Cleared>(RE::LocationCleared::GetEventSource());
+		Add<RE::LevelIncrease::Event, Metric::level, Level>(RE::LevelIncrease::GetEventSource());
+		Add<RE::SkillIncrease::Event, Metric::skill, Skill>(RE::SkillIncrease::GetEventSource());
+		Add<RE::DragonSoulsGained::Event, Metric::soul, Soul>(RE::DragonSoulsGained::GetEventSource());
+		Add<RE::BooksRead::Event, Metric::book, Book>(RE::BooksRead::GetEventSource());
+		Add<RE::SpellsLearned::Event, Metric::spell, Spell>(RE::SpellsLearned::GetEventSource());
+		Add<RE::ItemCrafted::Event, Metric::craft, Craft>(RE::ItemCrafted::GetEventSource());
+		Add<RE::MenuOpenCloseEvent, Metric::menu, Menu>(RE::UI::GetSingleton());
+	}
+}

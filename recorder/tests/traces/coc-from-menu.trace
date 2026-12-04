@@ -1,0 +1,7 @@
+# tn-trace 1, probe 0.0.9
+123774.339	T1	menu	main	open
+123794.407	T1	menu	loading	close
+127373.664	T1	menu	main	close
+127376.831	T1	menu	loading	open
+135367.842	T1	menu	loading	close
+135555.631	T2	start	world
