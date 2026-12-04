@@ -1,0 +1,201 @@
+#pragma once
+
+#include "Store.h"
+
+#include <condition_variable>
+#include <list>
+#include <mutex>
+#include <optional>
+#include <ranges>
+#include <thread>
+#include <variant>
+
+namespace recorder
+{
+	struct Event
+	{
+		Kind kind;
+		Class priority;
+		double gameDays;
+		std::string body;
+		std::uint64_t ref{};
+	};
+
+	enum class BaselinePhase { initial, finalized };
+
+	struct Observation
+	{
+		std::uint64_t epoch;
+		bool active;
+		Id run;
+		bool baseline;
+		bool existingSaveWithoutRecord;
+		BaselinePhase baselinePhase{};
+	};
+
+	enum class Metric
+	{
+		questStartStop, questStatus, questStage, objective, location, discovered, cleared, cell, death,
+		bleedout, level, soul, book, skill, spell, combat, item, craft, sleep, wait, menu,
+		poll, save, writeRecord, count
+	};
+
+	struct Options
+	{
+		std::filesystem::path root;
+		std::size_t queueBytes{ 4u * 1024 * 1024 };
+		std::string plugin{ "0.1.0" };
+		std::string runtime;
+		Clock::time_point started{ Clock::now() };
+	};
+
+	class Recorder
+	{
+	public:
+		explicit Recorder(Options a_options, std::unique_ptr<RunFile> a_file = MakeRunFile());
+		~Recorder();
+
+		void PreLoad();
+		void Revert();
+		void Load(Candidate a_candidate);
+		void PostLoad(bool a_ok);
+		void NewGame();
+		bool World(std::uint64_t a_epoch, bool a_mainMenu, bool a_loadingMenu);
+		bool CharacterMenuClosed(std::uint64_t a_epoch);
+		Observation Observe() const;
+		std::optional<std::uint64_t> RecordEvent(std::uint64_t a_epoch, Event a_event,
+			BaselinePhase a_baselinePhase = BaselinePhase::initial);
+
+		template <std::ranges::input_range Quests>
+		void RecordCompletedQuests(std::uint64_t a_epoch, double a_gameDays, Quests&& a_quests)
+		{
+			constexpr std::string_view prefix = R"({"completedQuests":[)";
+			std::string body(prefix);
+			std::size_t count = 0;
+			const auto emit = [&] {
+				body += "]}";
+				RecordEvent(a_epoch, { Kind::questCompleted, Class::critical, a_gameDays, std::move(body) });
+				body = prefix;
+				count = 0;
+			};
+			for (auto&& quest : a_quests) {
+				if (count) {
+					body += ',';
+				}
+				body += quest;
+				if (++count == 100) {
+					emit();
+				}
+			}
+			if (count) {
+				emit();
+			}
+		}
+
+		void SaveName(std::string_view a_name);
+
+		template <class WriteRecord>
+		void Save(WriteRecord&& a_write, Clock::time_point a_started = Clock::now())
+		{
+			if (auto pending = CaptureSave()) {
+				const auto data = Encode(pending->head);
+				const auto beforeWrite = Clock::now();
+				const auto ok = a_write(data);
+				Measure(Metric::writeRecord, Clock::now() - beforeWrite);
+				if (ok) {
+					CompleteSave(std::move(*pending), a_started);
+					return;
+				}
+			}
+			Measure(Metric::save, Clock::now() - a_started);
+		}
+
+		void Measure(Metric a_metric, Clock::duration a_duration) noexcept;
+		bool TakeNotice() { return _status.notify.exchange(false); }
+		std::uint32_t LastError() const { return _status.lastError.load(); }
+
+	private:
+		using WallTime = std::chrono::system_clock::time_point;
+
+		struct Run
+		{
+			Head head;
+			Start by;
+			Cosave cosave;
+			WallTime at;
+			bool baseline{};
+			BaselinePhase baselinePhase{};
+		};
+
+		struct Gap
+		{
+			std::uint64_t first{};
+			std::uint64_t last{};
+			std::array<std::uint64_t, static_cast<std::size_t>(Kind::count)> counts{};
+		};
+
+		struct PendingSave
+		{
+			Head head;
+			std::shared_ptr<const std::string> name;
+			WallTime at;
+		};
+
+		struct End
+		{
+			Reason reason;
+			std::uint64_t last;
+		};
+
+		struct QueuedEvent
+		{
+			Event event;
+			std::uint64_t seq;
+			double ms;
+		};
+
+		struct Histogram
+		{
+			static constexpr std::size_t linear = 1024;
+			static constexpr std::size_t size = linear + 64;
+			std::array<std::atomic_uint64_t, size> buckets{};
+			std::atomic_uint64_t maxNanoseconds{};
+		};
+
+		using Entry = std::variant<Run, QueuedEvent, Gap, PendingSave, End>;
+		struct Item
+		{
+			Entry entry;
+			std::size_t bytes;
+		};
+		static constexpr std::size_t kItemBytes = sizeof(Item) + 2 * sizeof(void*);
+
+		void BeginLocked(Start a_start, const Candidate& a_candidate, Id a_run, Id a_character, WallTime a_at);
+		void EndLocked(Reason a_reason);
+		void EnqueueLocked(Entry a_entry, std::size_t a_extraBytes = 0);
+		void FlushGapLocked();
+		std::optional<PendingSave> CaptureSave();
+		void CompleteSave(PendingSave a_save, Clock::time_point a_started);
+		void Write(const Entry& a_entry);
+		void Writer();
+		void WriteHealth();
+
+		const Options _options;
+		mutable std::mutex _mutex;
+		std::condition_variable _ready;
+		std::optional<Run> _run;
+		bool _loading{};
+		std::uint64_t _epoch{};
+		Candidate _candidate;
+		std::shared_ptr<const std::string> _saveName;
+		std::list<Item> _queue;
+		Gap _gap;
+		std::size_t _queuedBytes{};
+		std::atomic_size_t _queuePeak{};
+		bool _closing{};
+		StoreStatus _status;
+		Store _store;
+		std::array<Histogram, static_cast<std::size_t>(Metric::count)> _perf;
+		std::thread _writer;
+	};
+}

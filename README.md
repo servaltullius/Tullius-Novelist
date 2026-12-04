@@ -1,6 +1,6 @@
 # Tullius Novelist (툴리우스 소설가)
 
-> 상태: **설계 단계, 아직 배포 전**. 지금 있는 코드는 0단계 검증 실험용 계측 플러그인(`probe/`)뿐입니다.
+> 상태: **설계 단계, 아직 배포 전**. 지금 있는 코드는 1단계 기록기(`recorder/`, 0.1.0, 게임 확인 전)와 0단계 검증 실험용 계측 플러그인(`probe/`)입니다.
 
 평소처럼 스카이림을 하고 저장만 하면, 그동안의 모험을 AI가 장편 소설로 엮어 주는 Skyrim SE/AE용 SKSE 모드입니다. 완성된 장은 게임 안에서 책으로 읽습니다.
 
@@ -17,6 +17,7 @@
 | [docs/design-draft.md](docs/design-draft.md) | 설계 초안 (판 번호는 문서 첫머리) |
 | [docs/activity-catalog.md](docs/activity-catalog.md) | 기록할 플레이 활동 전체 목록과 결정 |
 | [docs/stage0-checklist.md](docs/stage0-checklist.md) | 0단계 계측 플러그인 시험 체크리스트 |
+| [docs/stage1-plan.md](docs/stage1-plan.md) | 1단계 기록기의 구현 계획, 완료 조건, 결과 |
 | [docs/stage0-results.md](docs/stage0-results.md) | 0단계 계측 결과와 집필 시험 결과 |
 | [docs/research-verification-2026-11-06.md](docs/research-verification-2026-11-06.md) | 조사 검증 기록 |
 | [docs/reviews/](docs/reviews/) | 교차 검토(Codex) 원문과 정리 |
