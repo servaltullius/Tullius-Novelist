@@ -359,9 +359,51 @@ namespace recorder::plugin
 
 		void Spell(Recorder& a_recorder, const Observation& a_observed, const RE::SpellsLearned::Event& e)
 		{
+			// SE's Actor::AddSpell sends its spell argument. AE builds send an unwritten stack slot, so
+			// take the entry AddSpell appended to the player's added spells just before sending. Nothing
+			// locks that array against other threads, so the entry is copied instead of read in place.
+			using SpellType = RE::MagicSystem::SpellType;
+			const bool fromEvent = REL::Module::IsSE();
+			const void* candidate = nullptr;
+			std::string_view unknown;
+			if (fromEvent) {
+				candidate = e.spell;
+			} else if (const auto* player = RE::PlayerCharacter::GetSingleton(); !player) {
+				unknown = "noPlayer";
+			} else {
+				const auto& spells = player->GetActorRuntimeData().addedSpells;
+				const auto size = spells.size();
+				const auto* data = spells.data();
+				if (size == 0) {
+					unknown = "empty";
+				} else if (!data || !probe::text::CopyExact(data + (size - 1), &candidate, sizeof(candidate))) {
+					unknown = "unreadable";
+				}
+			}
+
+			const RE::SpellItem* spell = nullptr;
+			if (unknown.empty()) {
+				if (!candidate) {
+					unknown = "null";
+				} else if (spell = Checked<RE::SpellItem>(candidate); !spell) {
+					unknown = "notSpell";
+				}
+			}
+
 			Object body;
-			// The first slot in AE has contained integers and the player address.
-			body.Text("raw", RawValue(reinterpret_cast<std::uintptr_t>(e.spell)));
+			if (spell) {
+				if (const auto type = spell->GetSpellType(); type == SpellType::kSpell || type == SpellType::kLeveledSpell) {
+					body.Form("spell", spell);
+				} else {
+					body.Raw("spell", "null").Text("unknown", "type").Number("spellType", static_cast<int>(type));
+				}
+			} else {
+				body.Raw("spell", "null").Text("unknown", unknown);
+			}
+			body.Text("source", fromEvent ? "event" : "addedSpells");
+			if (!fromEvent) {
+				body.Text("confidence", "inferred");
+			}
 			Emit(a_recorder, a_observed, Kind::spell, Class::critical, std::move(body));
 		}
 
