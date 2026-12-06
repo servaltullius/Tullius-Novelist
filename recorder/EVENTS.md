@@ -5,7 +5,8 @@ Form fields hold `{"key":"…","name":"…"}`. Names are display names. A missin
 form is omitted. An event pointer that fails the form check is written as
 an address string in the corresponding `…Raw` field when the event meets
 its recording filter. Unresolved numeric form IDs appear as numbers in
-`…Id` fields. A field named `worldspaceId` holds the discovery event's
+`…Id` fields. `spell.learned` instead writes a null `spell` with an `unknown`
+reason. A field named `worldspaceId` holds the discovery event's
 worldspace string.
 
 Static keys use the defining plugin and its local hexadecimal form ID.
@@ -31,7 +32,7 @@ exists. The player key is `player`.
 | `soul` | critical | `souls` (value from the event). |
 | `book` | critical | `book`, `skillBook`. |
 | `skill` | low | `skill` (actor value enum), `value` (player's base value). |
-| `spell.learned` | critical | `raw`, the first slot as hexadecimal text. |
+| `spell.learned` | critical | `spell`, `source`, and on AE `confidence`. The engine sends the event from `Actor::AddSpell` when it adds, or fails to add, a spell of type 0 or 9 to the player; another plugin can also send it directly. It is not necessarily a first-time learn. On SE (`source` `event`) `spell` is the event's spell. AE builds send an unwritten stack slot, so there (`source` `addedSpells`, `confidence` `inferred`) `spell` is the last entry of the player's added spells, which `AddSpell` appends just before sending. That entry is the previous spell if the append failed or the event came from elsewhere, can be a later spell if another event sink adds one while handling this event, and can be stale while another thread changes the array. Without a spell, `spell` is null and `unknown` is `noPlayer`, `empty`, `unreadable` (the last entry could not be copied), `null`, `notSpell` (not a live spell form: unreadable, unregistered or another form type), or `type` with `spellType`. |
 | `combat` | normal | `actor`, `target`, `state` (0 none, 1 combat, 2 searching). |
 | `item` | normal | `item`, signed `count`, `from`, `to`. Either end can be the player. |
 | `craft` | normal | `item`, raw type flags `f08`, `f09`, `f0a`, occupied `furniture` reference. |

@@ -99,7 +99,7 @@ target_link_libraries(recorder_core_test PRIVATE recorder_core)
 target_compile_definitions(recorder_core_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(recorder_core_test PRIVATE /utf-8 /W4 /permissive-)
 
-set(TN_RECORDER_VERSION "0.1.0")
+set(TN_RECORDER_VERSION "0.1.1")
 add_commonlibsse_plugin(TulliusNovelist
     NAME "TulliusNovelist"
     AUTHOR "serval"
