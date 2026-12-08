@@ -8,13 +8,14 @@
 ## 준비
 
 1. MO2 시험 프로필(`TKL - MUNG ADDON - SPS Test`)에서 `TulliusNovelist-0.2.0`이 켜져 있고 `TulliusNovelist-0.1.1`과 `TulliusNovelistProbe-0.0.13`은 꺼져 있는지 본다(2026-12-08 확인 상태 그대로면 손댈 것 없음).
+   - E절(외부 사건)도 할 때는 시험 송신 모드 `houseCARL - TulliusNovelistTest`를 켜고 플러그인 `TulliusNovelistTest.esp`에 체크한다. 시험이 끝나면 다시 끈다.
 2. 게임을 켜고 세이브를 불러온 뒤, `문서\My Games\Skyrim Special Edition\SKSE\TulliusNovelist.log`의 마지막 줄이 `TulliusNovelist 0.2.0 runtime 1.6.1170.0 enabled=true`인지 본다.
 3. 시험을 시작한 시각을 메모한다(분석할 실행을 고르는 데 쓴다).
 4. **시험용 세이브에서 한다.** 아래에는 콘솔 명령(`tgm`, `fw`)과 퀘스트 받기가 들어 있다. 시작하자마자 새 슬롯에 수동 저장해 두고, 끝난 뒤 본편으로 이어 가지 않는다.
 
 ## 진행 방법
 
-- **게임을 한 번 켠 상태로 A부터 F까지 이어서 한다.** `health.json`의 진단 카운터와 처리 시간은 마지막으로 켠 게임 하나의 값만 남기 때문이다.
+- **게임을 한 번 켠 상태로 A부터 G까지 이어서 한다.** `health.json`의 진단 카운터와 처리 시간은 마지막으로 켠 게임 하나의 값만 남기 때문이다.
 - 다 못 해도 괜찮다. 못 한 항목은 결과에 "미관측"으로 나온다.
 - 한 일과 대략의 순서를 짧게 메모해 주면 분석이 정확해진다. 예: "C-2 하다가 동료가 따라오지 않음"
 - 키는 기본 배치 기준이다(지도 M, 대기 T, 콘솔 `~`, 웅크리기 왼쪽 Ctrl, 빠른 저장 F5).
@@ -53,11 +54,20 @@
    - 이미 진행 중이거나 받을 수 없으면, 다른 퀘스트를 한 단계 진행해 저널이 갱신되게 한다(그때는 `quest.journal`만 확인된다).
 2. 받은 뒤 **새 슬롯에 수동 저장**한다.
 
-## E. 저장 (A3 ①)
+## E. 외부 사건 (A3 ⑥)
+
+준비 단계에서 MO2의 `houseCARL - TulliusNovelistTest` 모드와 플러그인 `TulliusNovelistTest.esp`를 켜 두었을 때만 한다. 자세한 내용은 [tools/test-sender/README.md](../tools/test-sender/README.md)에 있다.
+
+1. 콘솔에 `help "Tullius Novelist Test Sender" 4`를 입력해 `SPEL` 줄의 폼 ID(`FE`로 시작)를 확인한다.
+2. `player.addspell <그 폼 ID>`를 입력한다. 알림으로 `Tullius Novelist test: 10 mod events sent`가 뜨면 보낸 것이다.
+   → `external` 2줄, `externalRejected`가 `oversize` 1·`badJson` 2·`badVersion` 2·`badSchema` 2만큼 늘고, `oversize` gap이 1줄 나와야 한다.
+3. 시험이 끝나면 MO2에서 이 모드를 다시 끈다.
+
+## F. 저장 (A3 ①)
 
 1. **빠른 저장(F5)** 을 한 번 더 한다.
 
-## F. 메인 메뉴, 새 게임, `coc` (A3 ②, A4)
+## G. 메인 메뉴, 새 게임, `coc` (A3 ②, A4)
 
 1. 일시정지 메뉴에서 **메인 메뉴로 나간다.**
 2. **새 게임**을 시작해 캐릭터 만들기 창을 그대로 닫고, 조작할 수 있게 될 때까지 진행한다(시작 방식은 모드 목록에 따라 다르다). 저장하지 않는다.
@@ -66,7 +76,6 @@
 
 ## 이번에는 못 하는 것
 
-- **외부 사건 ModEvent(A3 ⑥)**: `TulliusNovelist_Event`를 보내는 쪽이 아직 없다. 시험용 송신 모드를 따로 만든 뒤 확인한다.
 - **SE 1.5.97, AE 1.6.640, GOG**: 이 PC의 게임판이 아니다.
 
 ## 결과 보기
@@ -78,5 +87,5 @@ python tools/report_stage12a.py "$env:USERPROFILE\Documents\My Games\Skyrim Spec
 ```
 
 - 첫 줄은 저장소 무결성 검사(`check_store.py`) 결과다. 손상이면 그 이유부터 본다.
-- 끝의 요약표가 위 A~F와 같은 번호로 통과·미관측·이상을 보여 준다.
+- 끝의 요약표는 각 절 제목 옆의 A3·A4 번호로 통과·미관측·이상을 보여 준다. 외부 사건은 `external`이 1줄이라도 있으면 통과로 나오므로, 거부 카운터는 E-2의 기대값과 직접 맞춰 본다.
 - 메모와 함께 "끝났다"고만 알려 줘도 된다. 그러면 결과를 분석해 [stage1-2-plan.md](stage1-2-plan.md) 9장에 적는다.
