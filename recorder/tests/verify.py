@@ -667,6 +667,103 @@ def stage12a_autotest(output):
     print("자동 시험 판정: 세 모드 정상, 합성 반례 17건 확인")
 
 
+def menu_trace_output(root):
+    root.mkdir()
+    tool = REPO / "tools/menu_trace.py"
+    trace = root / "synthetic.jsonl"
+    stages = root / "stages.log"
+    header = dict(type="header", pid=123, startedUtc="2026-01-01T00:00:00.250000Z",
+                  startedSteadyNs=746000, tscHz=2_000_000_000, capacity=16384, dropped=0)
+    defaults = dict(t=400.0, tid=42, cpu0=2, cpu1=2, menu="HUD Menu", opening=True, tracked=False,
+                    active=False, emitted=False, wallNs=1001, outerNs=1500, cycles=4000,
+                    lookupNs=0, observeNs=0, stateNs=0, placeNs=0, emitNs=0, baselineNs=0,
+                    woke=False, contended=False, lockStages=[])
+    sub = dict(entityNs=18000, entityCount=3, keyFileNs=6000, keyFormatNs=1500, nameNs=7000,
+               copyCount=6, copyNs=12000, emitBodyNs=800, gameDaysNs=200, recordPreNs=300,
+               recordLockNs=400, recordLockedNs=2200, notifyNs=1700, recordPostNs=500)
+    slower_sub = dict(sub, entityNs=21000, copyCount=7, recordLockNs=800)
+    close_sub = dict(sub, entityNs=0, entityCount=0, keyFileNs=0, keyFormatNs=0, nameNs=0, copyCount=0, copyNs=0)
+    rows = [dict(defaults, seq=i, opening=i % 2 != 0) for i in range(1, 130)]
+    rows.extend([
+        dict(defaults, seq=130, t=750.5, menu="MapMenu", tracked=True, active=True,
+             emitted=True, wallNs=46500, outerNs=48000, cycles=24000, cpu1=3, sub=slower_sub,
+             lookupNs=100, observeNs=200, stateNs=300, placeNs=400, emitNs=38000, baselineNs=500),
+        dict(defaults, seq=131, t=760.0, menu="MapMenu", opening=False, tracked=True, active=True,
+             emitted=True, wallNs=33001, outerNs=34700, cycles=50000, observeNs=24000, emitNs=6500,
+             contended=True, lockStages=["observe"], sub=close_sub),
+        dict(defaults, seq=132, t=2000.0, menu="MapMenu", tracked=True, active=True, emitted=True,
+             wallNs=30001, outerNs=62000, cycles=64000, placeNs=21000, emitNs=6500, woke=True, sub=sub),
+        dict(defaults, seq=133, timed=False, wallNs=1001, sub=sub),
+        dict(defaults, seq=134, wallNs=0),
+    ])
+    trace.write_text("".join(json.dumps(row) + "\n" for row in (header, *rows)), encoding="utf-8")
+    stages.write_text(
+        f"2026-01-01T00:00:01.000500Z\t123\t{RUN}\tG2\tstart\n"
+        f"2026-01-01T00:00:01.001000Z\t456\t{PARENT}\tOTHER\tstart\n"
+        f"2026-01-01T00:00:01.002000Z\t123\t{RUN}\tG2.wait\tskip\n"
+        f"2026-01-01T00:00:01.100000Z\t123\t{RUN}\tG2\tok\n"
+        f"2026-01-01T00:00:02.000000Z\t123\t{RUN}\tG6b\tstart\n"
+        f"2026-01-01T00:00:03.000000Z\t123\t{RUN}\tquit\tok\n",
+        encoding="utf-8")
+
+    argv = [sys.executable, tool, trace, "--stage-log", stages]
+    report = json.loads(command([*argv, "--json"], quiet=True))
+    if report["overall"] != dict(n=132, p50us=2, p95us=2, p99us=34, maxUs=46.5):
+        raise ValueError(f"menu trace percentile mismatch: {report['overall']}")
+    menus = {(row["menu"], row["opening"]): (row["n"], row["p99us"]) for row in report["menus"]}
+    if menus != {("HUD Menu", True): (65, 1.001), ("HUD Menu", False): (64, 1.001),
+                 ("MapMenu", True): (2, 46.5), ("MapMenu", False): (1, 33.001)}:
+        raise ValueError(f"menu trace grouping mismatch: {menus}")
+    slow = report["slowest"]
+    detail = [(row["seq"], row["classification"], row["stage"], row["residualNs"], row["timingPreemptedLowerBoundNs"],
+               row["cpuChanged"], row["woke"], row["contended"]) for row in report["over20us"]]
+    if len(slow) != 10 or detail != [(130, "preempted", "G2", 36000.0, 34500.0, True, False, False),
+                                      (131, "lock", "G2", 9700.0, 8001.0, False, False, True),
+                                      (132, "place", "G6b", 30000.0, 0, False, True, False)]:
+        raise ValueError(f"menu trace attribution mismatch: {detail}")
+    other_times = [(row["otherNs"], row.get("emitOtherNs")) for row in slow[:4]]
+    if other_times != [(7000, 31500), (2501, 400), (2501, 400), (1001, None)]:
+        raise ValueError(f"menu trace unmeasured time mismatch: {other_times}")
+    expected_subs = {
+        ("MapMenu", True): dict(n=2, means=dict(sub, entityNs=19500, copyCount=6.5, recordLockNs=600)),
+        ("MapMenu", False): dict(n=1, means=close_sub),
+    }
+    summaries = {(row["menu"], row["opening"]): row["sub"] for row in report["menus"] if "sub" in row}
+    if summaries != expected_subs or [row.get("sub") for row in slow[:4]] != [slower_sub, close_sub, sub, None]:
+        raise ValueError(f"menu trace substage mismatch: {summaries}")
+    table = command([*argv, "--top", "1"], quiet=True)
+    if not all(value in table for value in ("p99 us", "34.000", "Slowest 1 calls", "preempted",
+                                            "stage=G2", "Calls over 20 us (3)", "stage=G6b  place",
+                                            "Substage averages", "19.500", "6.500",
+                                            "sub entityNs=21000 entityCount=3", "recordPostNs=500",
+                                            "otherNs=7000", "emitOtherNs=31500", "residual=36000.0 ns",
+                                            "Timing preemption lower bound=34500.0 ns")):
+        raise ValueError(f"menu trace table mismatch:\n{table}")
+
+    second = root / "second.jsonl"
+    extra = [dict(defaults, seq=1, menu="MapMenu", wallNs=1_131_001, cycles=None),
+             dict(defaults, seq=2, wallNs=4_500_000, cycles=None),
+             dict(defaults, seq=3, menu=None, address="0x1000", timed=True, wallNs=0),
+             dict(defaults, seq=4, menu=None, address="0x2000")]
+    second.write_text("".join(json.dumps(row) + "\n" for row in ({**header, "pid": 789}, *extra)), encoding="utf-8")
+    combined = json.loads(command([*argv, second, "--top", "0", "--json"], quiet=True))
+    if combined["overall"] != dict(n=136, p50us=2, p95us=2, p99us=2048, maxUs=4500) or combined["slowest"]:
+        raise ValueError(f"combined menu trace percentile mismatch: {combined['overall']}")
+    runs = [(row["pid"], row["n"], row["p99us"]) for row in combined["traces"]]
+    if runs != [(123, 132, 34), (789, 4, 4500)]:
+        raise ValueError(f"per-process menu trace percentile mismatch: {runs}")
+    unknown = {row["address"]: (row["n"], row["p99us"]) for row in combined["menus"] if row["menu"] is None}
+    if unknown != {"0x1000": (1, 0), "0x2000": (1, 1.001)}:
+        raise ValueError(f"menu trace address grouping mismatch: {unknown}")
+    combined_table = command([*argv, second, "--top", "0"], quiet=True)
+    if not all(value in combined_table for value in ("0x1000", "0x2000", "n=132, p99=34.000 us", "n=4, p99=4500.000 us")):
+        raise ValueError(f"combined menu trace table mismatch:\n{combined_table}")
+    combined_map = next(row for row in combined["menus"] if row["menu"] == "MapMenu" and row["opening"])
+    if combined_map["n"] != 3 or combined_map["sub"] != expected_subs["MapMenu", True]:
+        raise ValueError(f"old menu trace row affected substage averages: {combined_map}")
+    print("menu trace analyzer: percentiles, phases, substages, stage matching, and both output formats OK")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core", type=Path)
@@ -703,6 +800,7 @@ def main():
     gap_reason_boundaries(output / "stage12a")
     stage12a_report(output / "stage12a")
     stage12a_autotest(output / "stage12a")
+    menu_trace_output(output / "menu-trace")
     target = output.resolve(strict=True)
     if target.parent != base:
         raise ValueError(f"test artifact directory escaped {base}")

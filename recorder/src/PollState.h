@@ -41,10 +41,19 @@ namespace recorder::plugin
 		std::atomic_uint _open{ static_cast<unsigned>(WorldMenu::main) };
 	};
 
+	struct TravelPlace
+	{
+		std::uint32_t location{};
+		std::uint32_t cell{};
+		std::uint32_t worldspace{};
+
+		bool operator==(const TravelPlace&) const = default;
+	};
+
 	class TravelOrigin
 	{
 	public:
-		void Map(std::uint64_t a_epoch, bool a_open, std::string a_place = {}, Clock::time_point a_now = Clock::now())
+		void Map(std::uint64_t a_epoch, bool a_open, std::optional<TravelPlace> a_place = {}, Clock::time_point a_now = Clock::now())
 		{
 			std::lock_guard lock(_mutex);
 			if (!UseEpoch(a_epoch)) {
@@ -52,11 +61,11 @@ namespace recorder::plugin
 			}
 			_mapOpen = a_open;
 			if (a_open) {
-				_place = std::move(a_place);
+				_place = a_place;
 				_sawLoading = false;
 				_mapClosed.reset();
 				_loadingClosed.reset();
-			} else if (!_place.empty()) {
+			} else if (_place) {
 				_mapClosed = a_now;
 			}
 		}
@@ -79,7 +88,7 @@ namespace recorder::plugin
 		{
 			std::lock_guard lock(_mutex);
 			if (UseEpoch(a_epoch) && !_sawLoading) {
-				_place.clear();
+				_place.reset();
 				_mapClosed.reset();
 			}
 		}
@@ -94,14 +103,14 @@ namespace recorder::plugin
 			const auto mapExpired = !_sawLoading && (!_mapClosed || a_now - *_mapClosed >= 1s);
 			const auto loadExpired = _sawLoading && _loadingClosed && a_now - *_loadingClosed >= 2s;
 			if (mapExpired || loadExpired) {
-				_place.clear();
+				_place.reset();
 				_sawLoading = false;
 				_mapClosed.reset();
 				_loadingClosed.reset();
 			}
 		}
 
-		std::string Take(std::uint64_t a_epoch)
+		std::optional<TravelPlace> Take(std::uint64_t a_epoch)
 		{
 			std::lock_guard lock(_mutex);
 			if (!UseEpoch(a_epoch)) {
@@ -125,7 +134,7 @@ namespace recorder::plugin
 				_sawLoading = false;
 				_mapClosed.reset();
 				_loadingClosed.reset();
-				_place.clear();
+				_place.reset();
 			}
 			return true;
 		}
@@ -136,7 +145,7 @@ namespace recorder::plugin
 		bool _sawLoading{};
 		std::optional<Clock::time_point> _mapClosed;
 		std::optional<Clock::time_point> _loadingClosed;
-		std::string _place;
+		std::optional<TravelPlace> _place;
 	};
 
 	class EquipSchedule

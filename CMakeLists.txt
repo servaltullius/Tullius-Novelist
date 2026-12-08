@@ -100,6 +100,7 @@ target_link_libraries(recorder_core_test PRIVATE recorder_core)
 target_compile_definitions(recorder_core_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(recorder_core_test PRIVATE /utf-8 /W4 /permissive-)
 
+option(TN_MENU_TRACE "Collect per-call menu sink timings" OFF)
 set(TN_RECORDER_VERSION "0.2.0")
 add_commonlibsse_plugin(TulliusNovelist
     NAME "TulliusNovelist"
@@ -118,46 +119,52 @@ target_link_libraries(TulliusNovelist PRIVATE recorder_core)
 target_include_directories(TulliusNovelist PRIVATE recorder/src probe/src)
 target_compile_definitions(TulliusNovelist PRIVATE NOMINMAX TN_RECORDER_VERSION="${TN_RECORDER_VERSION}")
 target_compile_options(TulliusNovelist PRIVATE /utf-8 /W4 /permissive-)
-
-find_package(Python3 QUIET COMPONENTS Interpreter)
-if(NOT Python3_EXECUTABLE)
-    set(Python3_EXECUTABLE python)
+if(TN_MENU_TRACE)
+    target_compile_definitions(recorder_core PUBLIC TN_MENU_TRACE=1)
+    target_sources(TulliusNovelist PRIVATE recorder/src/MenuTrace.cpp)
 endif()
-set(TN_RECORDER_ZIP "${TN_BUILD_ROOT}/TulliusNovelist-${TN_RECORDER_VERSION}.zip")
-set(TN_RECORDER_STAGE "${TN_PACKAGE_DIR}/recorder")
-set(TN_RECORDER_LANG "SKSE/Plugins/TulliusNovelist/lang")
-file(MAKE_DIRECTORY "${TN_RECORDER_STAGE}" "${TN_BUILD_ROOT}/tmp")
 
-add_custom_target(clean_recorder_package
-    COMMAND ${CMAKE_COMMAND} -E rm -f "${TN_RECORDER_ZIP}" "${TN_RECORDER_ZIP}.tmp"
-    VERBATIM
-)
-add_custom_target(package_recorder
-    COMMAND ${CMAKE_COMMAND} -E rm -f "${TN_RECORDER_ZIP}" "${TN_RECORDER_ZIP}.tmp"
-    COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/recorder/tests/verify.py"
-        "$<TARGET_FILE:recorder_core_test>" "$<TARGET_FILE:recorder_replay>" "${TN_BUILD_ROOT}/recorder-tests"
-    COMMAND ${CMAKE_COMMAND} -E env "TEMP=${TN_BUILD_ROOT}/tmp" "TMP=${TN_BUILD_ROOT}/tmp"
-        "$<TARGET_FILE:probe_text_test>"
-    COMMAND ${CMAKE_COMMAND} -E env "TEMP=${TN_BUILD_ROOT}/tmp" "TMP=${TN_BUILD_ROOT}/tmp"
-        "$<TARGET_FILE:probe_records_test>"
-    COMMAND ${CMAKE_COMMAND} -E make_directory "${TN_RECORDER_STAGE}/${TN_RECORDER_LANG}"
-    COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:TulliusNovelist>" "SKSE/Plugins/TulliusNovelist.dll"
-    COMMAND ${CMAKE_COMMAND} -E copy "${PROJECT_SOURCE_DIR}/recorder/src/TulliusNovelist.ini"
-        "SKSE/Plugins/TulliusNovelist.ini"
-    COMMAND ${CMAKE_COMMAND} -E copy "${PROJECT_SOURCE_DIR}/recorder/src/lang/en.txt"
-        "${TN_RECORDER_LANG}/en.txt"
-    COMMAND ${CMAKE_COMMAND} -E copy "${PROJECT_SOURCE_DIR}/recorder/src/lang/ko.txt"
-        "${TN_RECORDER_LANG}/ko.txt"
-    COMMAND ${CMAKE_COMMAND} -E tar cf "${TN_RECORDER_ZIP}.tmp" --format=zip
-        "SKSE/Plugins/TulliusNovelist.dll" "SKSE/Plugins/TulliusNovelist.ini"
-        "${TN_RECORDER_LANG}/en.txt" "${TN_RECORDER_LANG}/ko.txt"
-    COMMAND ${CMAKE_COMMAND} -E rename "${TN_RECORDER_ZIP}.tmp" "${TN_RECORDER_ZIP}"
-    COMMAND ${CMAKE_COMMAND} -E echo "MO2 zip: ${TN_RECORDER_ZIP}"
-    WORKING_DIRECTORY "${TN_RECORDER_STAGE}"
-    DEPENDS TulliusNovelist recorder_core_test recorder_replay probe_text_test probe_records_test
-    USES_TERMINAL
-    VERBATIM
-)
+if(NOT TN_MENU_TRACE)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(NOT Python3_EXECUTABLE)
+        set(Python3_EXECUTABLE python)
+    endif()
+    set(TN_RECORDER_ZIP "${TN_BUILD_ROOT}/TulliusNovelist-${TN_RECORDER_VERSION}.zip")
+    set(TN_RECORDER_STAGE "${TN_PACKAGE_DIR}/recorder")
+    set(TN_RECORDER_LANG "SKSE/Plugins/TulliusNovelist/lang")
+    file(MAKE_DIRECTORY "${TN_RECORDER_STAGE}" "${TN_BUILD_ROOT}/tmp")
+
+    add_custom_target(clean_recorder_package
+        COMMAND ${CMAKE_COMMAND} -E rm -f "${TN_RECORDER_ZIP}" "${TN_RECORDER_ZIP}.tmp"
+        VERBATIM
+    )
+    add_custom_target(package_recorder
+        COMMAND ${CMAKE_COMMAND} -E rm -f "${TN_RECORDER_ZIP}" "${TN_RECORDER_ZIP}.tmp"
+        COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/recorder/tests/verify.py"
+            "$<TARGET_FILE:recorder_core_test>" "$<TARGET_FILE:recorder_replay>" "${TN_BUILD_ROOT}/recorder-tests"
+        COMMAND ${CMAKE_COMMAND} -E env "TEMP=${TN_BUILD_ROOT}/tmp" "TMP=${TN_BUILD_ROOT}/tmp"
+            "$<TARGET_FILE:probe_text_test>"
+        COMMAND ${CMAKE_COMMAND} -E env "TEMP=${TN_BUILD_ROOT}/tmp" "TMP=${TN_BUILD_ROOT}/tmp"
+            "$<TARGET_FILE:probe_records_test>"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${TN_RECORDER_STAGE}/${TN_RECORDER_LANG}"
+        COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:TulliusNovelist>" "SKSE/Plugins/TulliusNovelist.dll"
+        COMMAND ${CMAKE_COMMAND} -E copy "${PROJECT_SOURCE_DIR}/recorder/src/TulliusNovelist.ini"
+            "SKSE/Plugins/TulliusNovelist.ini"
+        COMMAND ${CMAKE_COMMAND} -E copy "${PROJECT_SOURCE_DIR}/recorder/src/lang/en.txt"
+            "${TN_RECORDER_LANG}/en.txt"
+        COMMAND ${CMAKE_COMMAND} -E copy "${PROJECT_SOURCE_DIR}/recorder/src/lang/ko.txt"
+            "${TN_RECORDER_LANG}/ko.txt"
+        COMMAND ${CMAKE_COMMAND} -E tar cf "${TN_RECORDER_ZIP}.tmp" --format=zip
+            "SKSE/Plugins/TulliusNovelist.dll" "SKSE/Plugins/TulliusNovelist.ini"
+            "${TN_RECORDER_LANG}/en.txt" "${TN_RECORDER_LANG}/ko.txt"
+        COMMAND ${CMAKE_COMMAND} -E rename "${TN_RECORDER_ZIP}.tmp" "${TN_RECORDER_ZIP}"
+        COMMAND ${CMAKE_COMMAND} -E echo "MO2 zip: ${TN_RECORDER_ZIP}"
+        WORKING_DIRECTORY "${TN_RECORDER_STAGE}"
+        DEPENDS TulliusNovelist recorder_core_test recorder_replay probe_text_test probe_records_test
+        USES_TERMINAL
+        VERBATIM
+    )
+endif()
 
 set(TN_AUTOTEST_VERSION "0.1.0")
 add_commonlibsse_plugin(TulliusNovelistAutoTest

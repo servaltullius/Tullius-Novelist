@@ -41,6 +41,72 @@ namespace recorder
 		poll, save, writeRecord, fastTravel, questJournal, questInstance, equip, external, count
 	};
 
+#if TN_MENU_TRACE
+	enum class MenuPhase : unsigned { lookup, observe, state, place, emit, baseline, count };
+
+	struct MenuTraceSignals
+	{
+		MenuPhase phase{ MenuPhase::count };
+		unsigned contendedPhases{};
+		bool woke{};
+		std::int64_t entityNs{};
+		std::uint64_t entityCount{};
+		std::int64_t keyFileNs{};
+		std::int64_t keyFormatNs{};
+		std::int64_t nameNs{};
+		std::uint64_t copyCount{};
+		std::int64_t copyNs{};
+		std::int64_t emitBodyNs{};
+		std::int64_t gameDaysNs{};
+		std::int64_t recordPreNs{};
+		std::int64_t recordLockNs{};
+		std::int64_t recordLockedNs{};
+		std::int64_t notifyNs{};
+		std::int64_t recordPostNs{};
+	};
+
+	extern thread_local MenuTraceSignals* g_menuTraceSignals;
+
+	inline std::int64_t MenuTraceNs(Clock::duration a_elapsed) noexcept
+	{
+		return std::chrono::duration_cast<std::chrono::nanoseconds>(a_elapsed).count();
+	}
+
+	class MenuSubTimer
+	{
+	public:
+		using Counter = std::int64_t MenuTraceSignals::*;
+
+		explicit MenuSubTimer(Counter a_total, Counter a_subtractFrom = nullptr) noexcept :
+			_total(a_total), _subtractFrom(a_subtractFrom)
+		{
+			if (_trace) {
+				_started = Clock::now();
+			}
+		}
+
+		~MenuSubTimer() { Finish(); }
+
+		void Finish() noexcept
+		{
+			if (_trace) {
+				const auto elapsed = MenuTraceNs(Clock::now() - _started);
+				_trace->*_total += elapsed;
+				if (_subtractFrom) {
+					_trace->*_subtractFrom -= elapsed;
+				}
+				_trace = nullptr;
+			}
+		}
+
+	private:
+		MenuTraceSignals* _trace{ g_menuTraceSignals };
+		Counter _total;
+		Counter _subtractFrom;
+		Clock::time_point _started;
+	};
+#endif
+
 	enum class ExternalRejection { oversize, badJson, badVersion, badSchema, count };
 
 	struct Diagnostics

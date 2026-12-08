@@ -20,6 +20,8 @@ namespace probe::text
 	// - C0 controls, DEL and C1 controls (U+0080-U+009F) as \uXXXX, and U+2028/U+2029 too, so
 	//   tools that split on any line break do not break a record line;
 	// - every byte that is not part of well-formed UTF-8 replaced by U+FFFD (one per byte).
+	// a_text must not overlap a_out.
+	void AppendJsonEscape(std::string& a_out, std::string_view a_text);
 	std::string JsonEscape(std::string_view a_text);
 
 	// True if the text is well-formed UTF-8 without control characters other than tab, line
