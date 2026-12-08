@@ -336,3 +336,17 @@ AnimTags=
 순서와 방법은 [stage1-2a-checklist.md](stage1-2a-checklist.md)에 있고, 결과는 `tools/report_stage12a.py`가 항목별로 보여 준다. 외부 사건은 시험 송신 모드([tools/test-sender](../tools/test-sender/README.md))로 정상 2건과 거부 사례 7건, 무시될 이름 1건을 보낸다.
 
 빠른 이동 1회와 지도만 열고 닫은 뒤 걸어서 이동하기, 별칭이 들어간 목표가 있는 퀘스트 진행(`quest.journal` 문장, `quest.instance`의 `aliasName`·`editorId`), 장비 교체 뒤 재스냅숏과 동료가 언로드됐다 돌아온 뒤의 재스냅숏, 정시 `world.time`, 시험용 `TulliusNovelist_Event` 발송, 아직 못 본 메뉴(Map·Dialogue·Main·RaceSex 등), 새 게임 또는 `coc` 시작.
+
+### 9.5 게임 안 자동 시험 (2026-12-08)
+
+9.4의 확인 중 자동으로 할 수 있는 것을 시험 DLL로 돌렸다(설계와 결과는 [autotest-plan.md](autotest-plan.md) 11장). 반영 빌드(DLL `c1762aa1…`)에서 A3 ①~⑥과 A4(`coc`)가 통과했다.
+
+- ① 저장 `saveUs` 1.8µs, `writeUs` 0.2µs.
+- ② 메뉴 Console·MapMenu·ContainerMenu·Lockpicking Menu·Sleep/Wait Menu의 열림·닫힘. 다만 `menu` p99가 34µs(표본 132), 재실행에서 28µs(표본 134)로 목표 20µs를 넘었다. 자동 시험은 메뉴를 몰아서 여닫으므로 일반 플레이 조건과 다르지만, 원인은 따로 재 봐야 한다.
+- ③ 빠른 이동: 지도를 닫고 3.2초 뒤의 이동은 `from` 없음, 0.56초 뒤의 이동은 `from`이 출발지. 엔진 순서는 도착 `location` → `fastTravel` → 로딩 닫힘 → `cell`이다(2.5절에서 남긴 미확인을 확인함).
+- ④ `quest.journal`(별칭 치환된 문장)과 `quest.instance`(`aliasName`). 시험 퀘스트 별칭에 "Stores Text"가 있어야 엔진이 치환한다.
+- ⑤ `world.time`(`deltaHours` 2.07), `weather` 순서, `player.state`(godMode, sneaking), 플레이어 재스냅숏. 이 모드팩은 무기를 벗으면 맨손 무기 폼(`Skyrim.esm:1F4`)이 오른손에 들어간다.
+- ⑥ 외부 사건 정상 2건과 거부 카운터, `oversize` gap. 소문자 이벤트 이름도 엔진 문자열 풀에서 합쳐져 받아졌다.
+- A4: `coc QASmoke`로 시작한 실행이 `by: coc`, 기준선 셀 `32AE7`.
+
+아직 사람이 해야 하는 것: 지도에서 직접 누르는 빠른 이동, 대화·거래·제작 메뉴, 동료 장비, 새 게임, 1-1 미관측 사건(발견·레벨·제작 등). [stage1-2a-checklist.md](stage1-2a-checklist.md)로 한다.
