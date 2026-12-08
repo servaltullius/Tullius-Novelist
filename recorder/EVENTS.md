@@ -28,7 +28,7 @@ exists. The player key is `player`.
 | `discovered` | critical | The event's `worldspaceId` and marker `name`. When the name is unavailable, `mapMarkerDataRaw` holds the event's raw pointer value alongside `worldspaceId`. |
 | `cleared` | critical | `location`, `cell`, `worldspace`, `interior`, `source: "currentLocation"`, `confidence: "inferred"`. |
 | `cell` | critical | `cell`, `interior`, `worldspace`, current player `location`. The poll compares the player location to the last accepted observation and records interior cell entry, interior–exterior transitions and worldspace changes. |
-| `fastTravel` | critical | Travel `hours`, or null for a nonfinite engine value. A matching map departure adds `from` with the origin's `location`, `cell`, and `worldspace` where available. On AE 1.6.1170 the arrival `location` row precedes `fastTravel`, and the arrival `cell` row follows the loading screen closing. |
+| `fastTravel` | critical | Travel `hours`, or null for a nonfinite engine value. A matching map departure adds `from` with the origin's `location`, `cell`, and `worldspace` where available. The map menu keeps only their form IDs; the travel event looks them up again by type, so a field is omitted if its form is no longer in the form map, and names are read at travel time. On AE 1.6.1170 the arrival `location` row precedes `fastTravel`, and the arrival `cell` row follows the loading screen closing. |
 | `death` | critical or normal | `dying`, `killer`, `unique`, `playerSide`. A killer can be a reference such as a trap. Only actors contribute to `playerSide`. Death is critical when `unique` or `playerSide` is true. |
 | `bleedout` | critical | `actor` (player or teammate). |
 | `level` | critical | `level` (new level). |
