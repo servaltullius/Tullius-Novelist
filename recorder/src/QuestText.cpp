@@ -3,11 +3,55 @@
 #include "Text.h"
 
 #include <cmath>
+#if TN_MENU_TRACE
+#include <fstream>
+#include <Windows.h>
+#endif
 
 namespace recorder::plugin
 {
 	namespace
 	{
+#if TN_MENU_TRACE
+		struct JournalCall
+		{
+			std::int64_t ns{};
+			std::uint64_t cycles{};
+		};
+
+		// Measurement build only: time the engine journal-text call and its thread cycles.
+		JournalCall TimedJournalText(RE::TESQuest& a_quest, RE::BSString& a_text, std::uint32_t a_instance)
+		{
+			ULONG64 before{};
+			ULONG64 after{};
+			QueryThreadCycleTime(GetCurrentThread(), &before);
+			const auto started = Clock::now();
+			a_quest.GetJournalTextForInstance(a_text, a_instance);
+			const auto ended = Clock::now();
+			QueryThreadCycleTime(GetCurrentThread(), &after);
+			return { std::chrono::duration_cast<std::chrono::nanoseconds>(ended - started).count(), after - before };
+		}
+
+		void NoteJournal(const RE::TESQuest& a_quest, std::uint32_t a_instance, const JournalCall& a_first,
+			const JournalCall& a_second, std::size_t a_bytes) noexcept
+		{
+			try {
+				const auto folder = SKSE::log::log_directory();
+				if (!folder) {
+					return;
+				}
+				const auto* file = a_quest.GetFile(0);
+				std::ofstream out(*folder / "TulliusNovelist-questtrace.log", std::ios::app);
+				out << std::format("{}\tpid={}\ttid={}\tquest={}\tinstance={}\tlocalized={}\tfirstNs={}\tfirstCycles={}"
+									   "\tsecondNs={}\tsecondCycles={}\tbytes={}\n",
+					Timestamp(std::chrono::system_clock::now()), GetCurrentProcessId(), GetCurrentThreadId(), Key(a_quest),
+					a_instance, file && file->IsLocalized(), a_first.ns, a_first.cycles, a_second.ns, a_second.cycles,
+					a_bytes);
+			} catch (...) {
+			}
+		}
+#endif
+
 		std::mutex g_mutex;
 		std::uint64_t g_epoch{};
 		std::size_t g_pending{};
@@ -101,7 +145,14 @@ namespace recorder::plugin
 			body.Form("quest", quest).Number("instance", a_instance);
 			if (a_stage) {
 				RE::BSString text;
+#if TN_MENU_TRACE
+				const auto first = TimedJournalText(*quest, text, a_instance);
+				RE::BSString again;
+				const auto second = TimedJournalText(*quest, again, a_instance);
+				NoteJournal(*quest, a_instance, first, second, text.size());
+#else
 				quest->GetJournalTextForInstance(text, a_instance);
+#endif
 				entry = FindInstance(*quest, a_instance);
 				if (!MatchesJournal(entry, *a_stage)) {
 					a_recorder.Counts().journalMismatch.fetch_add(1);
