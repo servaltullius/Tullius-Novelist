@@ -3,6 +3,7 @@
 #include "Store.h"
 
 #include <condition_variable>
+#include <deque>
 #include <list>
 #include <mutex>
 #include <optional>
@@ -37,16 +38,28 @@ namespace recorder
 	{
 		questStartStop, questStatus, questStage, objective, location, discovered, cleared, cell, death,
 		bleedout, level, soul, book, skill, spell, combat, item, craft, sleep, wait, menu,
-		poll, save, writeRecord, count
+		poll, save, writeRecord, fastTravel, questJournal, questInstance, equip, external, count
+	};
+
+	enum class ExternalRejection { oversize, badJson, badVersion, badSchema, count };
+
+	struct Diagnostics
+	{
+		std::atomic_uint64_t journalMismatch{};
+		std::atomic_uint64_t journalDropped{};
+		std::atomic_uint64_t journalEmpty{};
+		std::atomic_uint64_t questTextMissing{};
+		std::array<std::atomic_uint64_t, static_cast<std::size_t>(ExternalRejection::count)> externalRejected{};
 	};
 
 	struct Options
 	{
 		std::filesystem::path root;
 		std::size_t queueBytes{ 4u * 1024 * 1024 };
-		std::string plugin{ "0.1.0" };
+		std::string plugin{ "0.2.0" };
 		std::string runtime;
 		Clock::time_point started{ Clock::now() };
+		std::size_t detailPerSec{ 200 };
 	};
 
 	class Recorder
@@ -65,6 +78,8 @@ namespace recorder
 		Observation Observe() const;
 		std::optional<std::uint64_t> RecordEvent(std::uint64_t a_epoch, Event a_event,
 			BaselinePhase a_baselinePhase = BaselinePhase::initial);
+		void RecordGap(std::uint64_t a_epoch, Kind a_kind, GapReason a_reason);
+		Diagnostics& Counts() noexcept { return _diagnostics; }
 
 		template <std::ranges::input_range Quests>
 		void RecordCompletedQuests(std::uint64_t a_epoch, double a_gameDays, Quests&& a_quests)
@@ -101,9 +116,11 @@ namespace recorder
 				const auto data = Encode(pending->head);
 				const auto beforeWrite = Clock::now();
 				const auto ok = a_write(data);
-				Measure(Metric::writeRecord, Clock::now() - beforeWrite);
+				const auto elapsed = Clock::now() - beforeWrite;
+				Measure(Metric::writeRecord, elapsed);
 				if (ok) {
-					CompleteSave(std::move(*pending), a_started);
+					const auto writeUs = std::chrono::duration<double, std::micro>(elapsed).count();
+					CompleteSave(std::move(*pending), a_started, writeUs);
 					return;
 				}
 			}
@@ -115,6 +132,7 @@ namespace recorder
 		std::uint32_t LastError() const { return _status.lastError.load(); }
 
 	private:
+		friend struct RecorderTestAccess;
 		using WallTime = std::chrono::system_clock::time_point;
 
 		struct Run
@@ -132,6 +150,7 @@ namespace recorder
 			std::uint64_t first{};
 			std::uint64_t last{};
 			std::array<std::uint64_t, static_cast<std::size_t>(Kind::count)> counts{};
+			GapReason reason{};
 		};
 
 		struct PendingSave
@@ -139,6 +158,8 @@ namespace recorder
 			Head head;
 			std::shared_ptr<const std::string> name;
 			WallTime at;
+			double saveUs{};
+			double writeUs{};
 		};
 
 		struct End
@@ -174,8 +195,9 @@ namespace recorder
 		void EndLocked(Reason a_reason);
 		void EnqueueLocked(Entry a_entry, std::size_t a_extraBytes = 0);
 		void FlushGapLocked();
+		void RecordGapLocked(Kind a_kind, GapReason a_reason);
 		std::optional<PendingSave> CaptureSave();
-		void CompleteSave(PendingSave a_save, Clock::time_point a_started);
+		void CompleteSave(PendingSave a_save, Clock::time_point a_started, double a_writeUs);
 		void Write(const Entry& a_entry);
 		void Writer();
 		void WriteHealth();
@@ -190,12 +212,14 @@ namespace recorder
 		std::shared_ptr<const std::string> _saveName;
 		std::list<Item> _queue;
 		Gap _gap;
+		std::deque<Clock::time_point> _detailAccepted;
 		std::size_t _queuedBytes{};
 		std::atomic_size_t _queuePeak{};
 		bool _closing{};
 		StoreStatus _status;
 		Store _store;
 		std::array<Histogram, static_cast<std::size_t>(Metric::count)> _perf;
+		Diagnostics _diagnostics;
 		std::thread _writer;
 	};
 }

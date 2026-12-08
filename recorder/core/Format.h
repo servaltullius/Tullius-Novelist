@@ -49,13 +49,15 @@ namespace recorder
 
 	enum class Start { load, newGame, coc };
 	enum class Reason { load, newGame, revert };
-	enum class Class { critical, normal, low };
+	enum class Class { critical, normal, low, detail };
+	enum class GapReason { queue, budget, oversize };
 
 	enum class Kind
 	{
 		baseline, questCompleted, questState, questStage, questObjective, location, discovered,
 		cleared, cell, death, bleedout, level, soul, book, skill, spell, combat, item, craft,
-		party, rest, menu, count
+		party, rest, menu, fastTravel, questJournal, questInstance, worldTime, weather,
+		equipSnapshot, playerState, external, count
 	};
 
 	Id NewId();
@@ -65,6 +67,7 @@ namespace recorder
 	std::string_view Name(Cosave a_cosave);
 	std::string_view Name(Reason a_reason);
 	std::string_view Name(Class a_class);
+	std::string_view Name(GapReason a_reason);
 	Record Encode(const Head& a_head);
 	Candidate Decode(std::uint32_t a_version, std::span<const std::byte> a_bytes);
 	std::uint32_t Crc32(std::string_view a_text);

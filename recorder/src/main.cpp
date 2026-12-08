@@ -22,6 +22,7 @@ namespace recorder::plugin
 		std::atomic_bool g_pending{};
 		std::atomic_uint32_t g_callbackErrors{};
 		std::atomic_uint32_t g_writeFailures{};
+		std::atomic<double> g_lastWriteFailureUs{};
 		const std::string* g_notice{};
 
 		struct Settings
@@ -30,6 +31,7 @@ namespace recorder::plugin
 			bool invalidStorePath{};
 			std::filesystem::path store;
 			std::size_t queueBytes = 4096 * 1024;
+			std::size_t detailPerSec = 200;
 		};
 
 		std::string_view Trim(std::string_view a_text)
@@ -82,6 +84,12 @@ namespace recorder::plugin
 						const auto clamped = std::clamp<std::int64_t>(kb, 256,
 							static_cast<std::int64_t>(std::numeric_limits<std::size_t>::max() / 1024));
 						options.queueBytes = static_cast<std::size_t>(clamped) * 1024;
+					}
+				} else if (key == "DetailPerSec") {
+					std::size_t limit = 0;
+					const auto parsed = std::from_chars(value.data(), value.data() + value.size(), limit);
+					if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()) {
+						options.detailPerSec = limit ? std::max<std::size_t>(20, limit) : 0;
 					}
 				}
 			}
@@ -162,7 +170,8 @@ namespace recorder::plugin
 						Log(a_log, std::format("Recorder callback errors: {}", errors));
 					}
 					if (const auto failures = g_writeFailures.exchange(0)) {
-						Log(a_log, std::format("Co-save WriteRecord failures: {}", failures));
+						Log(a_log, std::format("Co-save WriteRecord failures: {} (last callback {:.3f} us)",
+							failures, g_lastWriteFailureUs.load()));
 					}
 					if (g_dataLoaded.load() && !g_pending.exchange(true)) {
 						if (auto* tasks = SKSE::GetTaskInterface()) {
@@ -190,14 +199,18 @@ namespace recorder::plugin
 			const auto started = Clock::now();
 			try {
 				if (auto* recorder = ActiveRecorder(); recorder && a_serialization) {
+					bool writeFailed = false;
 					recorder->Save([&](const Record& a_data) {
 						const auto written = a_serialization->WriteRecord(kRecordType, kRecordVersion, a_data.data(),
 							static_cast<std::uint32_t>(a_data.size()));
-						if (!written) {
-							g_writeFailures.fetch_add(1, std::memory_order_relaxed);
-						}
+						writeFailed = !written;
 						return written;
 					}, started);
+					if (writeFailed) {
+						const auto elapsed = Clock::now() - started;
+						g_lastWriteFailureUs.store(std::chrono::duration<double, std::micro>(elapsed).count());
+						g_writeFailures.fetch_add(1);
+					}
 				}
 			} catch (...) {
 				CallbackError();
@@ -338,7 +351,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		auto notice = std::make_unique<const std::string>((koreanUI && !korean.empty()) || english.empty() ?
 			std::move(korean) : std::move(english));
 		auto recorder = std::make_unique<Recorder>(Options{ std::move(settings.store), settings.queueBytes,
-			TN_RECORDER_VERSION, std::move(version), started });
+			TN_RECORDER_VERSION, std::move(version), started, settings.detailPerSec });
 		auto worker = std::jthread(Worker, recorder.get(), std::move(log));
 		g_notice = notice.get();
 		g_recorder.store(recorder.get());

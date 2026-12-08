@@ -80,6 +80,7 @@ add_custom_target(package_probe
 )
 
 add_library(recorder_core STATIC
+    recorder/core/External.cpp
     recorder/core/Format.cpp
     recorder/core/Recorder.cpp
     recorder/core/Store.cpp
@@ -99,7 +100,7 @@ target_link_libraries(recorder_core_test PRIVATE recorder_core)
 target_compile_definitions(recorder_core_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(recorder_core_test PRIVATE /utf-8 /W4 /permissive-)
 
-set(TN_RECORDER_VERSION "0.1.1")
+set(TN_RECORDER_VERSION "0.2.0")
 add_commonlibsse_plugin(TulliusNovelist
     NAME "TulliusNovelist"
     AUTHOR "serval"
@@ -109,6 +110,8 @@ add_commonlibsse_plugin(TulliusNovelist
         recorder/src/main.cpp
         recorder/src/Events.cpp
         recorder/src/GameData.cpp
+        recorder/src/QuestText.cpp
+        recorder/src/World.cpp
 )
 target_precompile_headers(TulliusNovelist PRIVATE recorder/src/Plugin.h)
 target_link_libraries(TulliusNovelist PRIVATE recorder_core)

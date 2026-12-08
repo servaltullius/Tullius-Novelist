@@ -3,6 +3,7 @@
 #include <format>
 #include <stdexcept>
 #include <system_error>
+#include <thread>
 #include <Windows.h>
 
 namespace recorder
@@ -58,24 +59,10 @@ namespace recorder
 			Handle _handle;
 		};
 
-		std::uint32_t Publish(const std::filesystem::path& a_temp, const std::filesystem::path& a_dest,
-			std::string_view a_text, DWORD a_flags)
+		std::uint32_t Move(const std::filesystem::path& a_temp, const std::filesystem::path& a_dest,
+			std::uint32_t a_flags)
 		{
-			Handle handle;
-			handle.value = CreateFileW(a_temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-				FILE_ATTRIBUTE_NORMAL, nullptr);
-			if (handle.value == INVALID_HANDLE_VALUE) {
-				return GetLastError();
-			}
-			auto error = Write(handle.value, a_text);
-			handle.Close();
-			if (!error && !MoveFileExW(a_temp.c_str(), a_dest.c_str(), a_flags)) {
-				error = GetLastError();
-			}
-			if (error) {
-				DeleteFileW(a_temp.c_str());
-			}
-			return error;
+			return MoveFileExW(a_temp.c_str(), a_dest.c_str(), a_flags) ? ERROR_SUCCESS : GetLastError();
 		}
 
 		std::filesystem::path Temp(const std::filesystem::path& a_root, std::string_view a_base)
@@ -89,9 +76,39 @@ namespace recorder
 		return std::make_unique<WinFile>();
 	}
 
-	Store::Store(std::filesystem::path a_root, std::unique_ptr<RunFile> a_file, StoreStatus& a_status) :
-		_root(std::move(a_root)), _file(std::move(a_file)), _status(a_status)
+	Store::Store(std::filesystem::path a_root, std::unique_ptr<RunFile> a_file, StoreStatus& a_status,
+		MoveOperation a_moveFile) :
+		_root(std::move(a_root)), _file(std::move(a_file)), _status(a_status),
+		_moveFile(a_moveFile ? a_moveFile : Move)
 	{}
+
+	std::uint32_t Store::Publish(const std::filesystem::path& a_temp, const std::filesystem::path& a_dest,
+		std::string_view a_text, std::uint32_t a_flags)
+	{
+		using namespace std::chrono_literals;
+		Handle handle;
+		handle.value = CreateFileW(a_temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+			FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (handle.value == INVALID_HANDLE_VALUE) {
+			return GetLastError();
+		}
+		auto error = Write(handle.value, a_text);
+		handle.Close();
+		if (!error) {
+			error = _moveFile(a_temp, a_dest, a_flags);
+			for (const auto delay : { 20ms, 50ms, 100ms }) {
+				if (error != ERROR_SHARING_VIOLATION && error != ERROR_ACCESS_DENIED) {
+					break;
+				}
+				std::this_thread::sleep_for(delay);
+				error = _moveFile(a_temp, a_dest, a_flags);
+			}
+		}
+		if (error) {
+			DeleteFileW(a_temp.c_str());
+		}
+		return error;
+	}
 
 	std::uint32_t Store::CheckSchema()
 	{
@@ -206,7 +223,7 @@ namespace recorder
 		}
 	}
 
-	void Store::Health(std::string_view a_performance, std::size_t a_queuePeak)
+	void Store::Health(std::string_view a_performance, std::size_t a_queuePeak, std::string_view a_diagnostics)
 	{
 		if (_healthTemp.empty()) {
 			return;
@@ -214,8 +231,8 @@ namespace recorder
 		constexpr std::array states{ "idle", "recording", "stopped" };
 		const auto state = states.at(static_cast<std::size_t>(_status.state.load()));
 		const auto health = std::format(
-			"{{\"schema\":1,\"state\":\"{}\",\"lastError\":{},\"queuePeakBytes\":{},\"perf\":{}}}\n",
-			state, _status.lastError.load(), a_queuePeak, a_performance);
+			"{{\"schema\":1,\"state\":\"{}\",\"lastError\":{},\"queuePeakBytes\":{},\"perf\":{},{}}}\n",
+			state, _status.lastError.load(), a_queuePeak, a_performance, a_diagnostics);
 		Publish(_healthTemp, _root / "health.json", health, MOVEFILE_REPLACE_EXISTING);
 	}
 }

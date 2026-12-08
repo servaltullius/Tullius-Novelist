@@ -1,3 +1,4 @@
+#include "External.h"
 #include "Recorder.h"
 #include "../src/PollState.h"
 
@@ -15,6 +16,23 @@
 
 using namespace recorder;
 using namespace std::chrono_literals;
+
+namespace recorder
+{
+	struct RecorderTestAccess
+	{
+		static std::unique_lock<std::mutex> Lock(Recorder& a_recorder)
+		{
+			return std::unique_lock(a_recorder._mutex);
+		}
+
+		static std::size_t QueueBytes(Recorder& a_recorder)
+		{
+			const auto lock = Lock(a_recorder);
+			return a_recorder._queuedBytes;
+		}
+	};
+}
 
 namespace
 {
@@ -512,6 +530,460 @@ namespace
 		std::cout << "condition 4 future store: co-save intact, store schema 2 untouched\n";
 	}
 
+	void DetailQueueLimit(const std::filesystem::path& a_root, std::ostream& a_points)
+	{
+		Point point;
+		{
+			auto file = std::make_unique<GateFile>();
+			auto* gate = file.get();
+			Recorder recorder({ .root = a_root, .queueBytes = 8192, .runtime = "test", .detailPerSec = 0 },
+				std::move(file));
+			recorder.NewGame();
+			Require(EventAt(recorder, 1) == 1, "could not pin the writer");
+			gate->Wait();
+			Require(EventAt(recorder, 2, Class::detail, 1000) == 2, "detail below 30% was dropped");
+			Require(!EventAt(recorder, 3, Class::detail, 1000), "detail above 30% was accepted");
+			Require(EventAt(recorder, 4, Class::low, 1000) == 4, "same event exceeded the low queue limit");
+			gate->Release();
+			point = Save(recorder)->point;
+		}
+		Require(point.cutoff == 4, "detail queue drop did not consume seq");
+		a_points << "detail-queue\t" << PointText(point) << "\t2\n";
+	}
+
+	void DetailBudget(const std::filesystem::path& a_root, std::ostream& a_points)
+	{
+		Point first;
+		Point second;
+		{
+			auto file = std::make_unique<GateFile>();
+			auto* gate = file.get();
+			Recorder recorder({ .root = a_root, .queueBytes = 32768, .runtime = "test", .detailPerSec = 2 },
+				std::move(file));
+			recorder.NewGame();
+			const auto epoch = recorder.Observe().epoch;
+			Require(EventAt(recorder, 1) == 1, "could not pin the writer before timing the detail window");
+			gate->Wait();
+			for (unsigned i = 2; i <= 21; ++i) {
+				Require(EventAt(recorder, i, Class::detail) == i, "detail limit was not clamped to 20");
+			}
+			Require(!EventAt(recorder, 22, Class::detail), "21st detail exceeded its budget");
+			Require(!EventAt(recorder, 23, Class::detail), "22nd detail exceeded its budget");
+			recorder.RecordGap(epoch - 1, Kind::external, GapReason::oversize);
+			recorder.RecordGap(epoch, Kind::external, GapReason::oversize);
+			Require(!EventAt(recorder, 25, Class::detail, 10000), "detail queue limit did not take precedence");
+			Require(!EventAt(recorder, 26, Class::detail), "detail budget reset prematurely");
+			recorder.RecordGap(epoch, Kind::external, GapReason::oversize);
+			recorder.Save([&](const Record& a_record) {
+				first = Decode(kRecordVersion, a_record).head.point;
+				recorder.RecordGap(epoch, Kind::external, GapReason::oversize);
+				return true;
+			});
+			gate->Release();
+			std::this_thread::sleep_for(1050ms);
+			Require(EventAt(recorder, 29, Class::detail) == 29, "detail budget did not renew after a second");
+			second = Save(recorder)->point;
+			recorder.Revert();
+			recorder.NewGame();
+			for (unsigned i = 1; i <= 20; ++i) {
+				Require(EventAt(recorder, i, Class::detail) == i, "new run inherited previous detail budget");
+			}
+		}
+		Require(first.cutoff == 27 && second.cutoff == 29, "mixed gap cutoff or epoch mismatch");
+		a_points << "detail-budget\t" << PointText(first) << "\t2\n";
+		a_points << "detail-budget\t" << PointText(second) << "\t2\n";
+		{
+			Recorder recorder({ .root = a_root / "unlimited", .runtime = "test", .detailPerSec = 0 });
+			recorder.NewGame();
+			for (unsigned i = 1; i <= 201; ++i) {
+				Require(EventAt(recorder, i, Class::detail) == i, "unlimited detail was budgeted");
+			}
+		}
+		std::cout << "A1 detail: queue precedence, mixed gaps, safe cutoffs, renewed and unlimited budget\n";
+	}
+
+	void BoundedGapSwitches(const std::filesystem::path& a_root, std::ostream& a_points,
+		GapReason a_firstReason, Kind a_secondKind, GapReason a_secondReason)
+	{
+		constexpr unsigned pairs = 3000;
+		constexpr std::size_t limit = 8192;
+		auto file = std::make_unique<GateFile>();
+		auto* gate = file.get();
+		Recorder recorder({ .root = a_root, .queueBytes = limit, .runtime = "test" }, std::move(file));
+		recorder.NewGame();
+		Require(EventAt(recorder, 1) == 1, "could not pin the writer before alternating drop reasons");
+		gate->Wait();
+		const auto epoch = recorder.Observe().epoch;
+		const auto dropPair = [&] {
+			recorder.RecordGap(epoch, Kind::level, a_firstReason);
+			recorder.RecordGap(epoch, a_secondKind, a_secondReason);
+		};
+		for (unsigned i = 0; i < pairs; ++i) {
+			dropPair();
+		}
+		Require(RecorderTestAccess::QueueBytes(recorder) <= limit, "alternating drop reasons exceeded the queue limit");
+
+		Point first;
+		recorder.Save([&](const Record& a_record) {
+			first = Decode(kRecordVersion, a_record).head.point;
+			dropPair();
+			return true;
+		});
+		const auto second = Save(recorder)->point;
+		gate->Release();
+		recorder.Revert();
+		Require(first.cutoff == 1 + 2 * pairs && second.cutoff == first.cutoff + 2,
+			"alternating drops lost seqs across a save cutoff");
+		for (const auto point : { first, second }) {
+			a_points << a_root.filename().string() << '\t' << PointText(point) << "\t2\n";
+		}
+	}
+
+	void InvalidGapEnums(const std::filesystem::path& a_root)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		recorder.NewGame();
+		const auto epoch = recorder.Observe().epoch;
+		recorder.RecordGap(epoch, Kind::count, GapReason::queue);
+		recorder.RecordGap(epoch, static_cast<Kind>(-1), GapReason::budget);
+		Require(EventAt(recorder, 1) == 1, "invalid gap kind modified an empty gap or seq");
+		recorder.RecordGap(epoch, Kind::level, GapReason::oversize);
+		recorder.RecordGap(epoch, Kind::level, static_cast<GapReason>(-1));
+		recorder.RecordGap(epoch, Kind::level, static_cast<GapReason>(3));
+		Require(EventAt(recorder, 3) == 3, "invalid gap reason modified a pending gap or seq");
+	}
+
+	void GapAcrossLoadAndRevert(const std::filesystem::path& a_root, Kind a_kind, GapReason a_reason)
+	{
+		Id firstRun;
+		{
+			Recorder recorder({ .root = a_root, .runtime = "test" });
+			recorder.NewGame();
+			firstRun = recorder.Observe().run;
+			Require(EventAt(recorder, 1) == 1, "could not start gap lifecycle test");
+			recorder.PreLoad();
+			recorder.RecordGap(recorder.Observe().epoch, a_kind, a_reason);
+			recorder.PostLoad(false);
+			Require(EventAt(recorder, 2) == 2, "gap during PreLoad consumed a seq");
+
+			recorder.RecordGap(recorder.Observe().epoch, a_kind, a_reason);
+			recorder.Revert();
+			const auto reverted = recorder.Observe();
+			Require(!reverted.run, "Revert left an active run");
+			recorder.RecordGap(reverted.epoch, a_kind, a_reason);
+			recorder.NewGame();
+			Require(EventAt(recorder, 1) == 1, "gap after Revert consumed a seq in the next run");
+		}
+		const auto gap = Line(std::format(R"({{"k":"gap","first":3,"last":3,"n":{{"{}":1}},"reason":"{}")",
+			Name(a_kind), Name(a_reason)));
+		const auto end = Line(R"({"k":"end","reason":"revert","last":3)");
+		Require(RunText(a_root, firstRun).ends_with(gap + end), "Revert did not write the open gap before end.last");
+	}
+
+	void SaveTiming(const std::filesystem::path& a_root)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		recorder.NewGame();
+		std::atomic_bool locked{};
+		std::atomic_bool returning{};
+		std::jthread contender;
+		recorder.Save([&](const Record&) {
+			contender = std::jthread([&] {
+				auto lock = RecorderTestAccess::Lock(recorder);
+				locked.store(true);
+				locked.notify_one();
+				returning.wait(false);
+				std::this_thread::sleep_for(50ms);
+			});
+			locked.wait(false);
+			returning.store(true);
+			returning.notify_one();
+			return true;
+		});
+	}
+
+	void ExternalPayloads(const std::filesystem::path& a_root, std::ostream& a_points)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		recorder.NewGame();
+		const auto epoch = recorder.Observe().epoch;
+		const std::string fields = R"("v":1,"kind":"custom","occurrenceId":"42","rating":"general","certainty":"fact","source":"test")";
+		const auto submit = [&](const std::string& a_json, float a_version = 1) {
+			RecordExternal(recorder, epoch, 3.5, a_version, a_json.c_str());
+		};
+
+		submit("{" + fields + "}");
+		auto boundary = "{" + fields + R"(,"padding":")";
+		boundary.append(4096 - boundary.size() - 2, 'x');
+		boundary += "\"}";
+		Require(boundary.size() == 4096, "external test input was not sized to 4096 bytes");
+		submit(boundary);
+		boundary.insert(boundary.size() - 2, 1, 'x');
+		submit(boundary);
+		std::string korean;
+		for (int i = 0; i < 200; ++i) {
+			korean += "한";
+		}
+		submit("{" + fields + R"(,"text":)" + Quote(korean) + "}");
+		submit("{" + fields + R"(,"text":)" + Quote(korean + "한") + "}");
+		submit("{\r\n" + fields + ",\"other\":[null,true,false,-2.1e+4],\"text\":\"\\uD83D\\uDE00\"}");
+		submit("{" + fields + ",}");
+		submit("{" + fields + R"(,"source":"duplicate"})");
+		submit("{" + fields + R"(,"nested":[{"name":1,"\u006eame":2}]})");
+		submit("{" + fields + ",\"invalid\":\"\xc0\x80\"}");
+		submit("{" + fields + R"(,"text":"\uD800"})");
+		submit("{" + fields + R"(,"text":"\uDC00"})");
+		submit("{" + fields + ",\"text\":\"a\tb\"}");
+		RecordExternal(recorder, epoch, 3.5, 1.0f, nullptr);
+		submit("[" + fields + "]");
+		submit("{" + fields + R"(,"other":01})");
+		submit("{" + fields + "}", 2);
+		submit("{" + fields + "}", std::numeric_limits<float>::quiet_NaN());
+		submit(R"({"v":2)" + fields.substr(5) + "}");
+		submit(R"({"v":-1)" + fields.substr(5) + "}");
+		submit(R"({"v":1e99999999)" + fields.substr(5) + "}");
+		submit(R"({"v":"1")" + fields.substr(5) + "}");
+		submit(R"({"v":1.00000000000000000001)" + fields.substr(5) + "}");
+		submit(R"({"v":0.01e+2)" + fields.substr(5) + "}");
+		submit(R"({"v":1,"kind":"custom","occurrenceId":"42","rating":"general","certainty":"fact"})");
+		submit(R"({"v":1,"kind":"unknown","occurrenceId":"42","rating":"general","certainty":"fact","source":"test"})");
+		submit(R"({"v":1,"kind":"custom","occurrenceId":"","rating":"general","certainty":"fact","source":"test"})");
+		submit("{" + fields + R"(,"text":1})");
+		const auto point = Save(recorder)->point;
+		Require(point.cutoff == 6, "external rejections or acceptances consumed incorrect seqs");
+		a_points << "external\t" << PointText(point) << "\t0\n";
+	}
+
+	void ExternalDepthAndNumbers(const std::filesystem::path& a_root)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		recorder.NewGame();
+		const auto epoch = recorder.Observe().epoch;
+		const auto& badJson = recorder.Counts().externalRejected.at(static_cast<std::size_t>(ExternalRejection::badJson));
+		const std::string prefix = R"({"v":1,"kind":"custom","occurrenceId":"limits","rating":"general","certainty":"fact","source":"test","extra":)";
+		const auto check = [&](std::string a_value, bool a_valid, const char* a_message) {
+			const auto before = badJson.load();
+			const auto json = prefix + a_value + '}';
+			RecordExternal(recorder, epoch, 3.5, 1.0f, json.c_str());
+			Require(badJson.load() == before + (a_valid ? 0 : 1), a_message);
+		};
+		check(std::string(31, '[') + "0" + std::string(31, ']'), true, "JSON depth 32 rejected");
+		check(std::string(32, '[') + "0" + std::string(32, ']'), false, "JSON depth 33 accepted");
+		std::string nestedObject = "0";
+		for (int depth = 2; depth <= 32; ++depth) {
+			nestedObject = R"({"key":)" + nestedObject + '}';
+		}
+		check(nestedObject, true, "JSON object depth 32 rejected");
+		check(R"({"key":)" + nestedObject + '}', false, "JSON object depth 33 accepted");
+		check("1e308", true, "finite JSON number rejected");
+		check("1e309", false, "positive JSON overflow accepted");
+		check("-1e309", false, "negative JSON overflow accepted");
+		check("-1e-999", true, "JSON underflow rejected");
+		Require(Save(recorder)->point.cutoff == 4, "valid depth and number inputs did not enter the queue");
+	}
+
+	void ExternalSyntaxAndText(const std::filesystem::path& a_root)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		recorder.NewGame();
+		const auto epoch = recorder.Observe().epoch;
+		const std::string fields = R"("kind":"custom","occurrenceId":"syntax")";
+		const std::string values = R"(,"rating":"general","certainty":"fact","source":"test")";
+		const auto withVersion = R"({"v":1,)" + fields;
+		const auto body = withVersion + values;
+		const auto valid = body + '}';
+		const auto submit = [&](const std::string& a_json) {
+			RecordExternal(recorder, epoch, 3.5, 1.0f, a_json.c_str());
+		};
+		const auto reject = [&](const std::string& a_json, ExternalRejection a_reason, const char* a_message) {
+			const auto& counter = recorder.Counts().externalRejected.at(static_cast<std::size_t>(a_reason));
+			const auto before = counter.load();
+			submit(a_json);
+			Require(counter.load() == before + 1, a_message);
+		};
+
+		using enum ExternalRejection;
+		reject(valid + " 1", badJson, "trailing JSON number did not count as badJson");
+		reject(valid + "{}", badJson, "trailing JSON object did not count as badJson");
+		reject(body + R"(,"extra":[1,]})", badJson, "array trailing comma did not count as badJson");
+		reject(body + ",}", badJson, "object trailing comma did not count as badJson");
+		reject(body + R"(,"text":"\x"})", badJson, "unknown escape did not count as badJson");
+		reject(body + R"(,"text":"\u123"})", badJson, "short Unicode escape did not count as badJson");
+		reject(body + R"(,"text":"\uD83D\u0041"})", badJson, "invalid surrogate pair did not count as badJson");
+		reject('{' + fields + values + '}', badSchema, "missing v did not count as badSchema");
+		reject(withVersion + R"(,"rating":"invalid","certainty":"fact","source":"test"})",
+			badSchema, "invalid rating did not count as badSchema");
+		reject(withVersion + R"(,"rating":"general","certainty":"invalid","source":"test"})",
+			badSchema, "invalid certainty did not count as badSchema");
+		reject(withVersion + R"(,"rating":"general","certainty":"fact","source":""})",
+			badSchema, "empty source did not count as badSchema");
+
+		submit(body + ",\"text\":\"line\xe2\x80\xa8" "paragraph\xe2\x80\xa9" "end\"}");
+		Require(Save(recorder)->point.cutoff == 1, "raw Unicode line and paragraph separators were not accepted");
+
+		constexpr std::string_view smile = "\xf0\x9f\x98\x80";
+		std::string emoji;
+		for (int i = 0; i < 200; ++i) {
+			emoji += smile;
+		}
+		submit(body + R"(,"text":)" + Quote(emoji) + '}');
+		emoji += smile;
+		reject(body + R"(,"text":)" + Quote(emoji) + '}', badSchema, "201 four-byte characters did not count as badSchema");
+		Require(Save(recorder)->point.cutoff == 2, "200 four-byte characters were not accepted at the boundary");
+		std::cout << "A1 external: syntax and schema rejections, Unicode separators and 200 four-byte code points\n";
+	}
+
+	unsigned g_moveAttempts{};
+	unsigned g_moveFailures{};
+	std::uint32_t g_moveError{ ERROR_SHARING_VIOLATION };
+
+	std::uint32_t ShareViolation(const std::filesystem::path& a_temp, const std::filesystem::path& a_dest,
+		std::uint32_t a_flags)
+	{
+		if (++g_moveAttempts <= g_moveFailures) {
+			return g_moveError;
+		}
+		return MoveFileExW(a_temp.c_str(), a_dest.c_str(), a_flags) ? ERROR_SUCCESS : GetLastError();
+	}
+
+	void PublishRetry(const std::filesystem::path& a_root)
+	{
+		StoreStatus status;
+		Store store(a_root, MakeRunFile(), status, ShareViolation);
+		g_moveError = ERROR_SHARING_VIOLATION;
+		g_moveAttempts = 0;
+		g_moveFailures = 3;
+		const auto started = Clock::now();
+		store.Begin(NewId(), std::chrono::system_clock::now());
+		Require(store.Open() && g_moveAttempts == 4 && Clock::now() - started >= 170ms &&
+			std::filesystem::is_regular_file(a_root / "store.json"), "marker failed to publish on last retry");
+
+		g_moveError = ERROR_ACCESS_DENIED;
+		g_moveAttempts = 0;
+		g_moveFailures = 2;
+		store.Health("{}", 123, R"("journalDropped":0)");
+		Require(g_moveAttempts == 3 && std::filesystem::is_regular_file(a_root / "health.json"),
+			"health failed to publish after transient access denied");
+		g_moveError = ERROR_DISK_FULL;
+		g_moveAttempts = 0;
+		g_moveFailures = 4;
+		store.Health("{}", 456, R"("journalDropped":0)");
+		Require(g_moveAttempts == 1 && store.Open(), "non-retryable publish error should not retry");
+		g_moveError = ERROR_SHARING_VIOLATION;
+		g_moveAttempts = 0;
+		g_moveFailures = 4;
+		store.Health("{}", 456, R"("journalDropped":0)");
+		Require(g_moveAttempts == 4 && store.Open(), "health exceeded the three-retry cap");
+		std::ifstream health(a_root / "health.json", std::ios::binary);
+		const std::string text{ std::istreambuf_iterator<char>(health), {} };
+		Require(Contains(text, R"("queuePeakBytes":123,)"), "failed publish replaced the previous health file");
+		for (const auto& entry : std::filesystem::directory_iterator(a_root)) {
+			Require(entry.path().extension() != ".tmp", "failed publish leaked a temporary file");
+		}
+		store.Close();
+	}
+
+	void TravelOriginState()
+	{
+		const auto t0 = Clock::now();
+		recorder::plugin::TravelOrigin travel;
+		travel.Map(1, true, "origin", t0);
+		travel.Map(1, false, {}, t0);
+		travel.Play(1, t0 + 200ms);
+		Require(travel.Take(1) == "origin", "short grace window after map close dropped origin prematurely");
+		travel.Map(1, true, "origin", t0);
+		travel.Map(1, false, {}, t0);
+		travel.Play(1, t0 + 1100ms);
+		Require(travel.Take(1).empty(), "map-only visit retained a travel origin past grace window");
+		travel.Map(1, true, "origin", t0);
+		travel.Map(1, false, {}, t0);
+		travel.Move(1);
+		Require(travel.Take(1).empty(), "walk move without loading retained a travel origin");
+		travel.Map(1, true, "origin", t0);
+		travel.Map(1, false, {}, t0);
+		travel.Loading(1, true, t0);
+		travel.Loading(1, false, t0 + 100ms);
+		travel.Move(1);
+		travel.Play(1, t0 + 500ms);
+		Require(travel.Take(1) == "origin" && travel.Take(1).empty(), "fast travel failed to preserve origin across load-close move");
+		travel.Map(1, true, "door origin", t0);
+		travel.Map(1, false, {}, t0);
+		travel.Loading(1, true, t0);
+		travel.Loading(1, false, t0 + 100ms);
+		travel.Play(1, t0 + 2500ms);
+		Require(travel.Take(1).empty(), "non-fast-travel loading did not expire travel origin");
+		travel.Map(1, true, "old origin", t0);
+		Require(travel.Take(2).empty(), "new epoch reused a travel origin");
+		travel.Map(1, true, "stale origin", t0);
+		Require(travel.Take(2).empty(), "stale map event reopened a travel origin");
+	}
+
+	void EquipScheduleState()
+	{
+		recorder::plugin::EquipSchedule equipment;
+		const Observation run{ 1, true, NewId(), true, false };
+		const auto t0 = Clock::time_point{};
+		const std::uint32_t actor = 42;
+		const std::vector onlyActor{ actor };
+
+		equipment.Ensure(run, actor, false, t0);
+		Require(equipment.TakeDue(run, t0 + 2s).empty(), "unchanged actor with a snapshot was rescheduled");
+		equipment.Ensure(run, actor, true, t0);
+		equipment.Ensure(run, actor, true, t0 + 1s);
+		Require(equipment.TakeDue(run, t0 + 1499ms).empty(), "baseline was due before settling");
+		Require(equipment.TakeDue(run, t0 + 1500ms) == onlyActor, "repeated baseline request postponed the deadline");
+		Require(equipment.TakeDue(run, t0 + 2s).empty(), "due reservation was consumed twice");
+
+		equipment.Changed(run, actor, t0 + 2s);
+		equipment.Changed(run, actor, t0 + 3s);
+		Require(equipment.TakeDue(run, t0 + 3500ms).empty(), "new equip event did not extend the deadline");
+		equipment.Changed(run, actor, t0 + 4s);
+		equipment.Changed(run, actor, t0 + 5s);
+		equipment.Changed(run, actor, t0 + 6s);
+		Require(equipment.TakeDue(run, t0 + 6999ms).empty(), "equip deadline was earlier than the 5-second cap");
+		Require(equipment.TakeDue(run, t0 + 7s) == onlyActor, "equip burst exceeded the 5-second cap");
+
+		equipment.Unavailable(run, actor);
+		Require(equipment.TakeDue(run, t0 + 10s).empty(), "unavailable actor was retried before reappearing");
+		const Observation laterEpoch{ 2, true, run.run, true, false };
+		equipment.Ensure(laterEpoch, actor, false, t0 + 10s);
+		Require(equipment.TakeDue(laterEpoch, t0 + 11499ms).empty(), "returning actor did not get a fresh deadline");
+		Require(equipment.TakeDue(laterEpoch, t0 + 11500ms) == onlyActor,
+			"returning actor with a snapshot lost its pending observation");
+
+		equipment.Changed(laterEpoch, actor, t0 + 12s);
+		equipment.Unavailable(laterEpoch, actor);
+		equipment.Ensure(laterEpoch, actor, true, t0 + 13s);
+		Require(equipment.TakeDue(run, t0 + 14s).empty(), "old epoch consumed the current reservation");
+		Require(equipment.TakeDue(laterEpoch, t0 + 13500ms) == onlyActor,
+			"unavailability or retry replaced a newer equip burst");
+
+		equipment.Unavailable(laterEpoch, actor);
+		equipment.Changed(laterEpoch, actor + 1, t0 + 14s);
+		const Observation nextRun{ 3, true, NewId(), false, false };
+		equipment.Ensure(nextRun, actor, false, t0 + 15s);
+		equipment.Unavailable(laterEpoch, actor);
+		equipment.Changed(laterEpoch, actor + 1, t0 + 15s);
+		equipment.Ensure(nextRun, actor, false, t0 + 16s);
+		Require(equipment.TakeDue(nextRun, t0 + 18s).empty(), "new run inherited an old equip reservation or retry");
+
+		equipment.Unavailable(nextRun, actor);
+		equipment.Changed(nextRun, actor, t0 + 19s);
+		Require(equipment.TakeDue(nextRun, t0 + 20499ms).empty(), "equip change bypassed settling after unavailability");
+		Require(equipment.TakeDue(nextRun, t0 + 20500ms) == onlyActor, "equip change did not restore an unavailable actor");
+
+		equipment.Ensure(nextRun, actor, true, t0 + 21s);
+		equipment.Changed(nextRun, actor, t0 + 22s);
+		equipment.Changed(nextRun, actor, t0 + 20s);
+		Require(equipment.TakeDue(nextRun, t0 + 23499ms).empty(), "older equip change shortened an existing deadline");
+		equipment.Changed(nextRun, actor, t0 + 23s);
+		equipment.Changed(nextRun, actor, t0 + 24s);
+		equipment.Changed(nextRun, actor, t0 + 25s);
+		Require(equipment.TakeDue(nextRun, t0 + 25999ms).empty(), "equip burst settled before the cap from Ensure");
+		Require(equipment.TakeDue(nextRun, t0 + 26s) == onlyActor, "equip burst did not cap at five seconds from Ensure");
+		std::cout << "A1 equip: settled baseline, burst cap, returning teammate, epoch and run transitions\n";
+	}
+
 	void PauseForKill(const char* a_mark)
 	{
 		std::osyncstream(std::cout) << a_mark << std::endl;
@@ -598,6 +1070,21 @@ int wmain(int argc, wchar_t* argv[])
 		Condition4Failure(root, points, ERROR_ACCESS_DENIED, "access-denied");
 		Condition4Failure(root, points, ERROR_PATH_NOT_FOUND, "folder-deleted");
 		Condition4Schema(root / "future");
+		DetailQueueLimit(root / "detail-queue", points);
+		DetailBudget(root / "detail-budget", points);
+		BoundedGapSwitches(root / "gap-queue-oversize", points, GapReason::queue, Kind::external, GapReason::oversize);
+		BoundedGapSwitches(root / "gap-queue-budget", points, GapReason::queue, Kind::menu, GapReason::budget);
+		BoundedGapSwitches(root / "gap-budget-oversize", points, GapReason::budget, Kind::external, GapReason::oversize);
+		InvalidGapEnums(root / "invalid-gap-enums");
+		GapAcrossLoadAndRevert(root / "gap-revert-budget", Kind::menu, GapReason::budget);
+		GapAcrossLoadAndRevert(root / "gap-revert-oversize", Kind::external, GapReason::oversize);
+		SaveTiming(root / "save-timing");
+		ExternalPayloads(root / "external", points);
+		ExternalDepthAndNumbers(root / "external-depth-numbers");
+		ExternalSyntaxAndText(root / "external-syntax-text");
+		PublishRetry(root / "publish");
+		TravelOriginState();
+		EquipScheduleState();
 		return 0;
 	} catch (const std::exception& error) {
 		std::cerr << error.what() << '\n';
