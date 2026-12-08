@@ -158,3 +158,37 @@ add_custom_target(package_recorder
     USES_TERMINAL
     VERBATIM
 )
+
+set(TN_AUTOTEST_VERSION "0.1.0")
+add_commonlibsse_plugin(TulliusNovelistAutoTest
+    NAME "TulliusNovelistAutoTest"
+    AUTHOR "serval"
+    VERSION "${TN_AUTOTEST_VERSION}"
+    USE_ADDRESS_LIBRARY
+    SOURCES autotest/src/AutoTest.cpp
+)
+target_precompile_headers(TulliusNovelistAutoTest PRIVATE autotest/src/PCH.h)
+target_compile_definitions(TulliusNovelistAutoTest PRIVATE NOMINMAX)
+target_compile_options(TulliusNovelistAutoTest PRIVATE /utf-8 /W4 /permissive-)
+
+set(TN_AUTOTEST_ASSETS "${PROJECT_SOURCE_DIR}/tools/test-sender")
+set(TN_AUTOTEST_STAGE "${TN_PACKAGE_DIR}/autotest")
+set(TN_AUTOTEST_ZIP "${TN_BUILD_ROOT}/TulliusNovelistTest-${TN_AUTOTEST_VERSION}.zip")
+file(MAKE_DIRECTORY "${TN_AUTOTEST_STAGE}")
+add_custom_target(package_autotest
+    COMMAND ${CMAKE_COMMAND} -E rm -f "${TN_AUTOTEST_ZIP}" "${TN_AUTOTEST_ZIP}.tmp"
+    COMMAND ${CMAKE_COMMAND} -E make_directory Scripts SKSE/Plugins
+    COMMAND ${CMAKE_COMMAND} -E copy "${TN_AUTOTEST_ASSETS}/TulliusNovelistTest.esp" .
+    COMMAND ${CMAKE_COMMAND} -E copy "${TN_AUTOTEST_ASSETS}/Scripts/TNAutoTest.pex"
+        "${TN_AUTOTEST_ASSETS}/Scripts/TNTestSenderEffectScript.pex" Scripts
+    COMMAND ${CMAKE_COMMAND} -E copy "$<TARGET_FILE:TulliusNovelistAutoTest>"
+        SKSE/Plugins/TulliusNovelistAutoTest.dll
+    COMMAND ${CMAKE_COMMAND} -E tar cf "${TN_AUTOTEST_ZIP}.tmp" --format=zip
+        TulliusNovelistTest.esp Scripts/TNAutoTest.pex Scripts/TNTestSenderEffectScript.pex
+        SKSE/Plugins/TulliusNovelistAutoTest.dll
+    COMMAND ${CMAKE_COMMAND} -E rename "${TN_AUTOTEST_ZIP}.tmp" "${TN_AUTOTEST_ZIP}"
+    COMMAND ${CMAKE_COMMAND} -E echo "MO2 zip: ${TN_AUTOTEST_ZIP}"
+    WORKING_DIRECTORY "${TN_AUTOTEST_STAGE}"
+    DEPENDS TulliusNovelistAutoTest
+    VERBATIM
+)

@@ -1,9 +1,11 @@
 """Run the stage 1 replay, core, crash, and independent store checks."""
 import argparse
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 import json
 import math
+import os
 import shutil
 import subprocess
 import sys
@@ -494,6 +496,177 @@ def stage12a_report(output):
     print("A3·A4 report: 통과, 미관측, 이상, CRC 손상 뒤 복구, 버전·시각·runId 필터 확인")
 
 
+def stage12a_autotest(output):
+    rows = [dict(header(), plugin="0.2.0", by="load", at="2026-01-01T00:00:04Z")]
+    sword = {"key": "Skyrim.esm:12EB7"}
+    player = {"key": "player"}
+    quest = {"key": "TulliusNovelistTest.esp:802"}
+    whiterun = {"key": "Skyrim.esm:18A56"}
+    riverwood = {"key": "Skyrim.esm:13163"}
+    town = {"key": "Skyrim.esm:300"}
+    world = {"key": "Skyrim.esm:3C"}
+    overcast, clear, storm = "Skyrim.esm:ABC", "Skyrim.esm:81A", "Skyrim.esm:C8220"
+
+    def add(at, kind, ref=None, **data):
+        seq = len(rows)
+        row = dict(event(seq), ms=at * 1000, t=kind, d=data)
+        if ref is not None:
+            row["ref"] = ref
+        rows.append(row)
+        return seq
+
+    add(5, "baseline", name="테스트 영웅", location=riverwood)
+    add(5, "world.time", baseline=True)
+    add(5, "weather", baseline=True, weather=overcast)
+    add(5, "player.state", baseline=True, what="sneaking", value=False)
+    add(5, "equip.snapshot", baseline=True, actor=player, rightHand=sword)
+    for at, menu in enumerate(("Console", "MapMenu", "ContainerMenu", "Lockpicking Menu"), 12):
+        add(at, "menu", name=menu, opening=True)
+        add(at + 0.5, "menu", name=menu, opening=False)
+    add(17, "world.time", deltaHours=2)
+    add(18, "weather", previous=overcast, weather=clear)
+    add(20, "weather", previous=clear, weather=storm)
+    add(22, "player.state", what="godMode", value=True)
+    add(24, "player.state", what="godMode", value=False)
+    add(26, "player.state", what="sneaking", value=True)
+    released = add(28, "equip.snapshot", actor=player, rightHand=None)
+    add(31, "equip.snapshot", actor=player, rightHand=sword)
+    other_stage = add(35, "quest.stage", quest={"key": "Skyrim.esm:333"}, stage=10)
+    stage = add(35, "quest.stage", quest=quest, stage=10)
+    journal = add(35.1, "quest.journal", ref=stage, quest=quest, text="TN autotest journal for 테스트 영웅.")
+    objective = add(35.2, "quest.objective", quest=quest, index=10)
+    add(35.3, "quest.instance", ref=objective, quest=quest, aliases=[{"aliasName": "Hero", "name": "테스트 영웅"}])
+    add(39, "external", occurrenceId="tn-test-123-ok", text="시험 사건")
+    case = add(39.1, "external", occurrenceId="tn-test-123-case")
+    first_loading = add(45, "menu", name="Loading Menu", opening=True)
+    first = add(47, "fastTravel", hours=2.5)
+    first_location = add(47.2, "location", new=whiterun, cell=town, worldspace=world)
+    add(48, "menu", name="Loading Menu", opening=False)
+    first_cell = add(49, "cell", location=whiterun, cell=town, worldspace=world)
+    add(52.5, "menu", name="Loading Menu", opening=True)
+    add(53, "fastTravel", hours=2.5, **{"from": {"location": whiterun, "cell": town, "worldspace": world}})
+    riverwood_cell = {"key": "Skyrim.esm:400"}
+    add(53.2, "location", new=riverwood, cell=riverwood_cell, worldspace=world)
+    add(54, "menu", name="Loading Menu", opening=False)
+    add(55, "cell", location=riverwood, cell=riverwood_cell, worldspace=world)
+    rows.extend((
+        {"k": "gap", "reason": "oversize", "first": len(rows), "last": len(rows), "n": {"external": 1}},
+        {"k": "save", "name": "TN_output", "saveUs": 1000, "cutoff": len(rows), "at": "2026-01-01T00:01:01Z"},
+    ))
+
+    def utc(seconds):
+        minute, second = divmod(seconds, 60)
+        return f"2026-01-01T00:{int(minute):02d}:{second:06.3f}Z"
+
+    def line(at, step, status, **fields):
+        return "\t".join((utc(at), "123", RUN, step, status, *(f"{key}={value}" for key, value in fields.items()))) + "\n"
+
+    waits = {
+        "main": line(1.2, "main", "wait", main_menu="false", loading="true", message_box="false",
+                     busy="true", modal="false", fader="true"),
+        "G2": line(15.2, "G2", "wait", menu="ContainerMenu", close_attempt=1),
+        "G6a": line(51.5, "G6a", "wait", replied="true", ready="false",
+                    worldspace=world["key"], marker_distance=2800),
+    }
+    log = line(1, "marker", "ok", mode="game", save="TN_autotest_base", out_save="TN_output")
+    for step, start, end_at, fields in (
+        ("main", 1, 3, {}), ("load", 3, 6, {}), ("G0", 6, 7, {}), ("G1", 7, 12, {}),
+        ("G2", 12, 17, {"console_opened": utc(13), "console_closed": utc(13.5)}),
+        ("G3", 17, 35, {"weather_start": overcast, "weather_a": clear, "weather_b": storm,
+                       "sneaking_before": "false", "released_hand": "null"}),
+        ("G4", 35, 38, {}), ("G5", 38, 41, {}),
+        ("G6a", 41, 52, {"destination": "Whiterun", "map_closed": utc(43), "loading_open": utc(46),
+                           "arrived": utc(51), "location": whiterun["key"], "cell": town["key"], "worldspace": world["key"]}),
+        ("G6b", 52, 58, {"destination": "Riverwood", "map_closed": utc(53), "loading_open": utc(53.5),
+                           "arrived": utc(57), "location": riverwood["key"], "cell": riverwood_cell["key"],
+                           "worldspace": world["key"]}),
+        ("G7", 58, 63, {"out_save": "TN_output"}), ("G8", 63, 66, {}),
+    ):
+        log += line(start, step, "start") + waits.get(step, "") + line(end_at, step, "ok", **fields)
+    log += line(66, "quit", "ok")
+
+    def report(name, records, expected, reason, *, other=None, health_at=65, stage_log=log, mode="game"):
+        root, _ = fixture(output, f"autotest-{name}", records, other)
+        (root / "steps.log").write_text(stage_log, encoding="utf-8")
+        for suffix in ("ess", "skse"):
+            slot = "TN_autotest_base" if mode == "prepare" else "TN_output"
+            (root / f"{slot}.{suffix}").touch()
+        health = root / "health.json"
+        health.write_text(json.dumps({"externalRejected": {"oversize": 1, "badJson": 2,
+                                                            "badVersion": 2, "badSchema": 2}}), encoding="utf-8")
+        modified = datetime.fromisoformat(utc(0)).timestamp() + health_at
+        os.utime(health, (modified, modified))
+        return command([sys.executable, REPORT, root, "--autotest", root / "steps.log", "--mode", mode,
+                        "--process-start", utc(0), "--process-end", utc(70), "--saves", root,
+                        "--pid", "123", "--run-id", RUN], expected, reason, quiet=True)
+
+    report("pass", rows, 0, "이상 0 · 판정 불가 0")
+    missing_case = [dict(row, d={"occurrenceId": "other-normal"}) if i == case else row for i, row in enumerate(rows)]
+    prior = [dict(header(PARENT), plugin="0.2.0", at="2025-12-31T23:00:00Z"), dict(rows[case], seq=1)]
+    report("other-run", missing_case, 1, "G5 외부 사건 | 이상", other=prior)
+    overlap = [dict(prior[0], at=utc(10)), prior[1]]
+    report("overlap", rows, 1, "프로세스 실행 수 | 이상", other=overlap)
+    report("game-previous-run", [dict(rows[0], at=utc(2)), *rows[1:]], 1, "기록기 실행 머리 시각이 load 구간 밖")
+    report("stale-health", rows, 1, "G5 거부 카운터 | 판정 불가", health_at=-1)
+    report("wrong-slot", [*rows[:-1], dict(rows[-1], name="different")], 1, "지정 슬롯 저장 | 이상")
+    unarmed = "Skyrim.esm:1F4"
+    unarmed_rows = [dict(row, d=dict(row["d"], rightHand={"key": unarmed})) if i == released else row
+                    for i, row in enumerate(rows)]
+    unarmed_log = log.replace("released_hand=null", f"released_hand={unarmed}")
+    report("unarmed-weapon", unarmed_rows, 0, "G3 장비 | 통과", stage_log=unarmed_log)
+    report("different-release", unarmed_rows, 1, "G3 장비 | 이상")
+    other_weapon = "Skyrim.esm:13790"
+    armed_rows = [dict(row, d=dict(row["d"], rightHand={"key": other_weapon})) if i == released else row
+                  for i, row in enumerate(rows)]
+    report("other-weapon", armed_rows, 1, "G3 장비 | 이상",
+           stage_log=log.replace("released_hand=null", f"released_hand={other_weapon}"))
+    # AE 1.6.1170 sends the arrival location before TESFastTravelEndEvent (game AutoTest 2026-12-08).
+    reversed_travel = [dict(row, t=rows[first_location]["t"], d=rows[first_location]["d"]) if i == first
+                       else dict(row, t=rows[first]["t"], d=rows[first]["d"]) if i == first_location else row
+                       for i, row in enumerate(rows)]
+    report("location-first-travel", reversed_travel, 0, "G6a 도착 | 통과")
+    wrong_arrival = [dict(row, d=dict(row["d"], new=riverwood)) if i == first_location else row
+                     for i, row in enumerate(rows)]
+    report("wrong-arrival", wrong_arrival, 1, "G6a 도착 | 이상")
+    before_loading = [*rows[:first_loading], dict(rows[first_location], seq=first_loading, ms=44000),
+                      *(dict(row, seq=row["seq"] + 1) for row in rows[first_loading:first_location]),
+                      *rows[first_location + 1:]]
+    report("location-before-loading", before_loading, 1, "G6a 도착 | 이상")
+    wrong_worldspace = [dict(row, d=dict(row["d"], worldspace={"key": "Skyrim.esm:1A26F"})) if i == first_cell else row
+                        for i, row in enumerate(rows)]
+    report("wrong-cell-worldspace", wrong_worldspace, 1, "G6a 도착 | 이상")
+    wrong_ref = [dict(row, ref=other_stage) if i == journal else row for i, row in enumerate(rows)]
+    report("wrong-ref", wrong_ref, 1, "G4 퀘스트 저널 | 이상")
+    report("no-save", rows[:-1], 1, "지정 슬롯 저장 | 이상")
+    report("wrong-case", missing_case, 1, "G5 외부 사건 | 이상")
+    slow_loading = log.replace(f"loading_open={utc(53.5)}", f"loading_open={utc(54.5)}")
+    report("slow-loading", rows, 1, "G6b 지도 출발지 | 판정 불가", stage_log=slow_loading)
+
+    def short_log(mode, out_save, steps):
+        script_log = line(1, "marker", "ok", mode=mode, out_save=out_save)
+        for index, (step, fields) in enumerate(steps, 1):
+            script_log += line(index * 5, step, "start") + line(index * 5 + 4, step, "ok", **fields)
+        return script_log + line(66, "quit", "ok")
+
+    base = "TN_autotest_base"
+    prepare = short_log("prepare", base, (("main", {}), ("load", {}),
+                        ("P1", {"destination": "Riverwood", "location": riverwood["key"]}), ("P2", {"out_save": base})))
+    prepare_rows = [dict(rows[0], at=utc(11)), dict(rows[1], d={"location": whiterun}),
+                    dict(rows[first_location], seq=2, d={"new": riverwood})]
+    report("prepare", prepare_rows, 0, "prepare 기준 세이브 | 통과", stage_log=prepare, mode="prepare")
+    report("prepare-previous-run", [dict(prepare_rows[0], at=utc(9)), *prepare_rows[1:]], 1,
+           "기록기 실행 머리 시각이 load 구간 밖", stage_log=prepare, mode="prepare")
+    smoke = {"key": "Skyrim.esm:32AE7"}
+    coc = short_log("coc", "", (("main", {}), ("C1", {"cell": smoke["key"]}), ("C2", {})))
+    coc_rows = [dict(rows[0], by="coc", at=utc(11)), dict(rows[1], d={"cell": smoke})]
+    report("coc", coc_rows, 0, "coc QASmoke | 통과", stage_log=coc, mode="coc")
+    report("coc-previous-run", [dict(coc_rows[0], at=utc(9)), *coc_rows[1:]], 1,
+           "기록기 실행 머리 시각이 C1 구간 밖", stage_log=coc, mode="coc")
+    report("coc-later-run", [dict(coc_rows[0], at=utc(24.001)), *coc_rows[1:]], 1,
+           "기록기 실행 머리 시각이 C1 구간 밖", stage_log=coc, mode="coc")
+    print("자동 시험 판정: 세 모드 정상, 합성 반례 17건 확인")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core", type=Path)
@@ -529,6 +702,7 @@ def main():
     stage12a_checker(output / "stage12a")
     gap_reason_boundaries(output / "stage12a")
     stage12a_report(output / "stage12a")
+    stage12a_autotest(output / "stage12a")
     target = output.resolve(strict=True)
     if target.parent != base:
         raise ValueError(f"test artifact directory escaped {base}")
