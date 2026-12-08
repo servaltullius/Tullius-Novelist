@@ -333,6 +333,6 @@ AnimTags=
 
 ### 9.4 남은 게임 확인 (6.1절 A3·A4)
 
-순서와 방법은 [stage1-2a-checklist.md](stage1-2a-checklist.md)에 있고, 결과는 `tools/report_stage12a.py`가 항목별로 보여 준다.
+순서와 방법은 [stage1-2a-checklist.md](stage1-2a-checklist.md)에 있고, 결과는 `tools/report_stage12a.py`가 항목별로 보여 준다. 외부 사건은 시험 송신 모드([tools/test-sender](../tools/test-sender/README.md))로 정상 2건과 거부 사례 7건, 무시될 이름 1건을 보낸다.
 
 빠른 이동 1회와 지도만 열고 닫은 뒤 걸어서 이동하기, 별칭이 들어간 목표가 있는 퀘스트 진행(`quest.journal` 문장, `quest.instance`의 `aliasName`·`editorId`), 장비 교체 뒤 재스냅숏과 동료가 언로드됐다 돌아온 뒤의 재스냅숏, 정시 `world.time`, 시험용 `TulliusNovelist_Event` 발송, 아직 못 본 메뉴(Map·Dialogue·Main·RaceSex 등), 새 게임 또는 `coc` 시작.
