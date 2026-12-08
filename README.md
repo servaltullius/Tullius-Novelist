@@ -19,6 +19,7 @@
 | [docs/stage0-checklist.md](docs/stage0-checklist.md) | 0단계 계측 플러그인 시험 체크리스트 |
 | [docs/stage1-plan.md](docs/stage1-plan.md) | 1단계 1-1 기록기의 구현 계획, 완료 조건, 실측 결과 |
 | [docs/stage1-2-plan.md](docs/stage1-2-plan.md) | 1단계 1-2 기록기(세부 활동·저널·ModEvent·압축 판정) 구현 계획 |
+| [docs/stage1-2a-checklist.md](docs/stage1-2a-checklist.md) | 1-2a 기록기(0.2.0) 실기 점검표와 결과 보기(`tools/report_stage12a.py`) |
 | [docs/stage0-results.md](docs/stage0-results.md) | 0단계 계측 결과와 집필 시험 결과 |
 | [docs/research-verification-2026-11-06.md](docs/research-verification-2026-11-06.md) | 조사 검증 기록 |
 | [docs/reviews/](docs/reviews/) | 교차 검토(Codex) 원문과 정리 |

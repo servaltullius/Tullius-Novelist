@@ -13,6 +13,7 @@ import zlib
 
 REPO = Path(__file__).resolve().parents[2]
 CHECK = REPO / "tools/check_store.py"
+REPORT = REPO / "tools/report_stage12a.py"
 TRACES = Path(__file__).with_name("traces")
 RUN = "a" * 32
 CHARACTER = "b" * 32
@@ -354,6 +355,145 @@ def stage12a_checker(output):
     print("A1 checker: 0.1.x compatibility, supplement refs, historical save max, signed zero and gap reasons")
 
 
+def stage12a_report(output):
+    rows = [dict(header(), plugin="0.2.0", by="newGame", at="2026-12-08T11:00:00Z")]
+    seq = clock = 0
+
+    def add(event_type, advance=100, ref=None, **data):
+        nonlocal seq, clock
+        seq += 1
+        clock += advance
+        row = dict(event(seq), t=event_type, ms=clock, d=data)
+        if ref is not None:
+            row["ref"] = ref
+        rows.append(row)
+        return seq
+
+    for name in ("Dialogue Menu", "BarterMenu", "ContainerMenu", "Crafting Menu", "Lockpicking Menu",
+                 "Sleep/Wait Menu", "Console", "GiftMenu"):
+        add("menu", name=name, opening=True)
+        add("menu", name=name, opening=False)
+    map_seq = add("menu", name="MapMenu", opening=True)
+    add("menu", name="MapMenu", opening=False)
+    origin = {"key": "Skyrim.esm:1234", "name": "화이트런"}
+    target = {"key": "Skyrim.esm:2345", "name": "리버우드"}
+    location_seq = add("location", old=origin, new=target)
+    add("menu", name="Loading Menu", opening=True)
+    travel_seq = add("fastTravel", hours=2.5, **{"from": {"location": origin}})
+    add("menu", name="Loading Menu", opening=False)
+    cell_seq = add("cell", advance=4900, location=target)
+    add("location", advance=1, new={"key": "dyn:1", "name": "시간창 밖 위치"})
+    add("menu", name="MapMenu", opening=True)
+    add("menu", name="MapMenu", opening=False)
+    add("location", old=target, new=origin)
+
+    quest = {"key": "Skyrim.esm:3456", "name": "합성 퀘스트"}
+    stage = add("quest.stage", quest=quest, instance=1, stage=10, item=2)
+    add("quest.journal", ref=stage, quest=quest, instance=1, stage=10, item=2, text="저널 문장입니다.")
+    objective = add("quest.objective", quest=quest, instance=1, index=10, text="<Alias=Guide>와 대화")
+    add("quest.instance", ref=objective, quest=quest, instance=1,
+        aliases=[{"aliasId": 0, "aliasName": "Guide", "name": "리디아"}],
+        globals=[{"key": "Skyrim.esm:4567", "editorId": "TestCount", "value": 3}])
+    player = {"key": "player", "name": "플레이어"}
+    teammate = {"key": "ref=dyn:1;base=Skyrim.esm:5678", "name": "리디아"}
+    for baseline in (True, False):
+        add("world.time", baseline=baseline, **({} if baseline else {"deltaHours": 1}))
+        add("weather", baseline=baseline, previous="Skyrim.esm:A", weather="Skyrim.esm:B")
+        add("player.state", baseline=baseline, what="sneaking", value=not baseline)
+        for actor in (player, teammate):
+            add("equip.snapshot", baseline=baseline, actor=actor)
+    add("external", v=1, kind="custom", occurrenceId="synthetic-report",
+        rating="general", certainty="fact", source="verify")
+    for kind in ("discovered", "cleared", "level", "soul", "skill", "craft"):
+        add(kind)
+    save = {"k": "save", "cutoff": seq, "name": "합성 저장", "at": rows[0]["at"]}
+    rows.extend([dict(save, saveUs=500, writeUs=2), dict(save, saveUs=1000, writeUs=4)])
+    for reason, counts in (("queue", {"menu": 1}), ("budget", {"cell": 2}), ("oversize", {"external": 1})):
+        first = seq + 1
+        seq += sum(counts.values())
+        rows.append({"k": "gap", "first": first, "last": seq, "reason": reason, "n": counts})
+    rows.append(end(seq))
+
+    def report(store, *options, expected=0, status="OK"):
+        result = command([sys.executable, REPORT, store, *options], expected, quiet=True)
+        if not result.splitlines()[0].startswith(f"저장소 {status} — "):
+            raise ValueError(result)
+        return result
+
+    labels = ("A3-① 저장", "A3-② 메뉴", "A3-③ 빠른 이동", "A3-④ 퀘스트", "A3-⑤ 장면", "A3-⑥ 외부 사건", "A4")
+
+    def summary(result, statuses):
+        expected = ["항목 | 결과", *(f"{label} | {status}" for label, status in zip(labels, statuses))]
+        if result.splitlines()[-len(expected):] != expected:
+            raise ValueError(result)
+
+    old = [header(PARENT), event(1), end(1)]
+    root, _ = fixture(output, "report-pass", rows, old)
+    health = {"perf": {"menu": {"n": 22, "p99us": 20}}, "journalMismatch": 1, "journalEmpty": 0,
+              "questTextMissing": 0, "journalDropped": 0, "externalRejected": {"badJson": 1}}
+    (root / "health.json").write_text(json.dumps(health), encoding="utf-8")
+    result = report(root, "--since", "2026-12-08T20:00:00+09:00", "--runs", RUN, PARENT)
+    summary(result, ["통과"] * len(labels))
+    fragments = [
+        "저장소 OK — 전체 실행 2건", "aaaaaaaa 2026-12-08T11:00:00Z by=newGame cosave=none",
+        "saveUs 최대 1000 µs · 중앙값 750 µs", "writeUs 최대 4 µs · 중앙값 3 µs",
+        "MapMenu 열림 2회 · 닫힘 2회", "미관측 목록 — 없음", "menu p99 20 µs (마지막 프로세스",
+        'fastTravel hours=2.5 from={"location": {"key": "Skyrim.esm:1234", "name": "화이트런"}}',
+        "낡은 출발지 없음", '일치 · "저널 문장입니다."', '"aliasName": "Guide", "name": "리디아"',
+        '"editorId": "TestCount", "value": 3', "journalMismatch=1 · journalEmpty=0",
+        "world.time 변화 1건 · deltaHours=[1]", '"Skyrim.esm:A" → "Skyrim.esm:B"',
+        "sneaking 1건", "플레이어 재스냅숏 1건", '"리디아" (ref=dyn:1;base=Skyrim.esm:5678) 1건',
+        'external 1건 · kind별 custom 1건', 'externalRejected — {"badJson": 1}', "newGame·coc 실행 1건",
+        "level 1건", "queue gap 1줄 · 누락 사건 1건", "budget gap 1줄 · 누락 사건 2건",
+        "oversize gap 1줄 · 누락 사건 1건", "gap kind별 합계 — menu 1건, cell 2건, external 1건",
+    ]
+    if any(fragment not in result for fragment in fragments) or "cccccccc" in result:
+        raise ValueError(result)
+    travel = result.split("\nA3-③ 빠른 이동\n")[1].split("\nA3-④ 퀘스트\n")[0]
+    positions = [travel.index(f"    seq={item} ") for item in (map_seq, location_seq, travel_seq, cell_seq)]
+    if positions != sorted(positions) or "시간창 밖 위치" in travel:
+        raise ValueError(travel)
+    unfiltered = report(root)
+    summary(unfiltered, ["통과"] * len(labels))
+    if "cccccccc" in unfiltered or "level 2건" in unfiltered:
+        raise ValueError(unfiltered)
+
+    empty, _ = fixture(output, "report-empty", [dict(header(), plugin="0.10.0"), end(0)])
+    (empty / "health.json").write_text('{"journalMismatch":0}', encoding="utf-8")
+    result = report(empty)
+    # The empty run still starts by coc, which alone satisfies A4.
+    summary(result, ["미관측"] * (len(labels) - 1) + ["통과"])
+    if ("aaaaaaaa 2026-01-01T00:00:00.000Z by=coc" not in result
+            or "검토 반영 전 빌드의 health.json" not in result):
+        raise ValueError(result)
+    if "선택된 실행 없음" not in report(empty, "--since", "2026-01-01T00:00:00.001Z"):
+        raise ValueError("report included an execution earlier than --since")
+    if "선택된 실행 없음" not in report(root, "--runs", PARENT):
+        raise ValueError("report included an execution outside the eligible IDs")
+
+    broken, path = fixture(output, "report-damage", rows)
+    path.write_bytes(path.read_bytes().replace(b'"hours":2.5', b'"hours":2.6'))
+    result = report(broken, expected=1, status="손상")
+    if ("CRC mismatch" not in result.splitlines()[0] or "external 1건" not in result
+            or "fastTravel 0건" not in result or "A3-⑤ 장면 | 통과" not in result):
+        raise ValueError(result)
+
+    anomalies = []
+    for row in rows:
+        if row.get("t") == "fastTravel":
+            row = dict(row, d={"hours": 2.5})
+        if row.get("t") == "quest.journal":
+            row = dict(row, d=dict(row["d"], item=3))
+        if row["k"] == "save":
+            row = dict(row, saveUs=1001)
+        anomalies.append(row)
+    root, _ = fixture(output, "report-anomalies", anomalies)
+    (root / "health.json").write_text('{"perf":{"menu":{"p99us":21}}}', encoding="utf-8")
+    result = report(root)
+    summary(result, ["이상", "이상", "이상", "이상", "통과", "통과", "통과"])
+    print("A3·A4 report: 통과, 미관측, 이상, CRC 손상 뒤 복구, 버전·시각·runId 필터 확인")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core", type=Path)
@@ -388,6 +528,7 @@ def main():
     external_text_output(core)
     stage12a_checker(output / "stage12a")
     gap_reason_boundaries(output / "stage12a")
+    stage12a_report(output / "stage12a")
     target = output.resolve(strict=True)
     if target.parent != base:
         raise ValueError(f"test artifact directory escaped {base}")
