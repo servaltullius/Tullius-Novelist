@@ -1,6 +1,6 @@
 # 1단계 1-2 기록기 구현 계획
 
-- 판: 2 (2026-12-08). **계획 단계(구현 전)**. 새 컨텍스트 독립 감사(8장) 지적 17건과 시험 맹점을 반영했다.
+- 판: 3 (2026-12-08). **1-2a(0.2.0)를 구현했고 게임에서 확인하는 중이다**(9장). 1-2b는 구현 전이다. 판 2에서 새 컨텍스트 독립 감사(8장) 지적 17건과 시험 맹점을 반영했다.
 - 근거: [stage1-plan.md](stage1-plan.md)(판 5, 1-1 실측 완료), [design-draft.md](design-draft.md)(v0.7.1) 4장·8장·9장·12장, [activity-catalog.md](activity-catalog.md)(v0.3.7) 17절, [stage0-results.md](stage0-results.md) B·C·F·N~R절.
 - 대상: `TulliusNovelist.dll` **0.2.0 (1-2a)** 및 **0.3.0 (1-2b)**. 이 문서와 [design-draft.md](design-draft.md)가 다르면 이 문서가 우선한다(7장).
 
@@ -285,6 +285,7 @@ AnimTags=
 - 독 바르기 취소/수락 시 `TESEquipEvent` vs `RE::PoisonedWeapon::Event` 발화 패턴(3.4절).
 - `MiscStatManager`/`QueryStat` 바이너리 바인딩 가용성(3.4절), TrueHUD 피해 슬롯 공존 여부, `ProcessLists` 탐지 폴링 안전성.
 - 필터링 후 1-2b의 실제 시간당 저장 용량과 10명 이상 전투 프레임 타임·프레임당 싱크 합계.
+- 1-2a 교차 검토(9.3절)에서 남긴 것: 폴링에서 `LookupByID`로 찾은 동료와 인벤토리 extra list의 수명, 저널 보충 중 엔진이 퀘스트 인스턴스를 동시에 해제하는 경우, `fastTravel.from`이 지도 닫힘 1초·로딩 닫힘 2초 타이머에 기대는 점(로딩 화면 없는 빠른 이동 포함), 메뉴 플래그와 출발 후보 사이의 짧은 경쟁, `health.json` 게시가 끝내 실패할 때 표시가 없는 점.
 
 ---
 
@@ -299,3 +300,37 @@ AnimTags=
   - 적 애니메이션 `t:"anim.actor"` 매핑 및 `TESSwitchRaceCompleteEvent` 변신 재부착 추가(3.3절).
   - `crisis` 회복 리셋을 `Poll()` 500ms 분주에 편입, `hpMax`를 `Actor::GetActorValueMax`로 수정, `DamageHook` 활성 체크·`Checked<RE::Actor>`·DoT→무효 통지 평가 순서 확정(2.7절, 3.1절).
   - `BSFixedString` `*new` 의도적 누수(종료 CTD 방지)·`memcpy` raw 포인터 비교 통일, `CopyCString(..., 4096 + 1)` off-by-one 수정, `TESEquipEvent` 최소 트리거 1-2a 편입, `LookupLoadedModByName || LookupLoadedLightModByName`, `RE::EffectSetting`, `fastTravel` 출발 후보 무효화, INI `[Adapters]` 단일 섹션 통일, 완료 조건 A1·A3·B1·B2·B3 보강.
+
+---
+
+## 9. 1-2a 구현 결과와 교차 검토 (2026-12-08)
+
+### 9.1 구현
+
+- `TulliusNovelist.dll` 0.2.0에 2.1~2.8절을 모두 넣었다. 새 파일은 `recorder/core/External.{h,cpp}`(외부 사건 검증), `recorder/src/QuestText.{h,cpp}`(저널 보충), `recorder/src/World.{h,cpp}`(장면 재료)이고, 폴링 상태는 `recorder/src/PollState.h`에 모았다. 사건 명세는 [recorder/EVENTS.md](../recorder/EVENTS.md)다.
+- 2.7절의 "500ms 폴링에서 플레이어 체력 비율 읽기"는 이를 쓰는 `crisis`(3.1절)와 함께 1-2b에서 넣는다.
+- `build-recorder.bat`의 시험(CoreTest, 재생, 강제 종료, 검사기, 계측기 시험)이 모두 통과하고 컴파일 경고는 없다.
+
+### 9.2 첫 실기 (AE 1.6.1170, 검토 반영 전 빌드)
+
+- 다른 프로젝트를 시험하던 세이브에서 프로세스 6번, 실행 기록 6개가 짧게(실행마다 1분 미만) 돌았다. `check_store.py`는 `store OK`였다. 이 빌드의 DLL SHA256은 `a2a2e327…`이고, 9.3절을 반영한 빌드는 `c1762aa1…`이다.
+- 확인한 것: 저장 4번 모두 `saveUs` 1.9~2.2µs, `writeUs` 0.2~0.3µs(A3 ①의 목표 1ms 이내). 메뉴 주소 비교로 `Loading Menu`·`BarterMenu`·`ContainerMenu`가 맞았고, 마지막 프로세스의 `menu` p99는 14.5µs(n=61)였다. `world.time`·`weather`·`player.state`·`equip.snapshot`(플레이어와 동료 1명) 기준선이 나왔다.
+- 아직 0건: `fastTravel`, `quest.journal`, `quest.instance`, `external`, 장비 교체 뒤 재스냅숏, 정시 `world.time`. A3의 ②~⑥ 나머지와 A4가 남았다.
+
+### 9.3 교차 검토
+
+- 커밋 전 diff(23개 파일)를 Sol(`gpt-6.2-sol`, 추론 xhigh)과 Neon(`gemini-4-neon-high`)에 같은 묶음으로 동시에 보였다. Sol 16건, Neon 7건이었고 그중 3건은 서로 겹쳤다. 지적은 사실을 확인해 나눴고, 수용한 것은 워커가 고쳤다. 고친 부분만 Neon에 다시 보여 나온 5건 중 4건을 더 반영했다.
+- 고친 것:
+  - **gap**: 사유가 바뀔 때 직전 `gap`을 넣을 자리가 큐에 없으면 그 `gap`에 합치고 `reason`을 `queue`로 올린다. 서로 다른 사유의 탈락만 번갈아 와도 큐가 설정값을 넘어 커지던 경로를 막았다.
+  - **외부 사건**: 중첩 깊이 32와 double로 무한대가 되는 수를 거부한다(Sol·Neon 공통. 4KB 안에 깊이 약 2000까지 넣을 수 있다. 이 PC의 Python 3.13.7은 깊이 2000을 읽고 3000에서 `RecursionError`를 냈다. 다른 판의 Python이나 2단계 EXE 파서는 한도가 다를 수 있어서, 읽는 쪽에 여유를 두려고 막았다). 날것의 U+2028·U+2029는 이스케이프로 바꿔 쓴다. 숫자 검사용 C 로케일은 DLL 종료 중에도 살아 있게 소멸자 없이 두고, 만들지 못하면 다음 호출에서 다시 만든다. 이름과 `strArg`가 대소문자를 무시하는 엔진 문자열 풀을 거친다는 점과, 그래서 `occurrenceId`가 대소문자를 무시하고도 유일해야 한다는 점을 문서에 적었다.
+  - **저널 보충**: 엔진 호출 뒤 stage·item을 다시 확인한다. 64개 상한은 epoch와 무관하게 실제로 예약된 작업 수로 센다. `health.json`에 `journalEmpty`·`questTextMissing`을 더했다.
+  - **장비 스냅숏**: 마감 때 읽을 수 없던 동료는 다시 보일 때 재예약한다(`EquipSchedule`). 늦게 들어온 이벤트가 마감을 앞당기지 않는다.
+  - **검사기**: `ref`는 같은 실행의 앞선 실제 사건이어야 하고, `quest.journal`은 `quest.stage`, `quest.instance`는 `quest.objective`를 가리켜야 한다. `saveUs`·`writeUs`의 음수 0을 거부한다.
+  - 그 밖: 달력 원값의 범위를 확인한 뒤 정수로 바꾸고, `RecordGap`은 잘못된 enum을 상태를 바꾸기 전에 버린다. 문서에 `saveUs` 측정 범위, `worn` 합산 규칙, `skyMode` 시점, `v`는 수치상 1이면 된다는 점, 저널 항목이 없는 스테이지도 `journalMismatch`에 섞인다는 점을 적었다.
+  - 시험: 사유 교대 3종(`budget`↔`oversize` 포함. 승격 줄을 지우면 실패하는 것을 확인함), `EquipSchedule` 전이, 외부 입력 경계(후행 토큰, 끝 쉼표, 잘못된 이스케이프와 서로게이트, 깊이, 이모지 200/201자), `ref` 경계, 사유가 섞인 `--point`를 더했다.
+- 반대한 것: 재사용된 문자열 주소에 다른 페이로드가 있을 수 있다는 지적(이벤트가 문자열 참조를 쥐고 있다), 날씨 `editorId`가 비리라는 지적(실기에서 `FogPF`로 채워졌다. 에디터 ID를 보존하는 모드가 없는 환경은 미확인), 거부 카운터가 epoch 만료 뒤에도 오른다는 지적, `external` p99 경고를 빼자는 지적, 정수 `-0`과 `ms`의 음수 0(값이 0과 같다).
+- 남긴 것은 7장 미확인 목록 끝에 더했다.
+
+### 9.4 남은 게임 확인 (6.1절 A3·A4)
+
+빠른 이동 1회와 지도만 열고 닫은 뒤 걸어서 이동하기, 별칭이 들어간 목표가 있는 퀘스트 진행(`quest.journal` 문장, `quest.instance`의 `aliasName`·`editorId`), 장비 교체 뒤 재스냅숏과 동료가 언로드됐다 돌아온 뒤의 재스냅숏, 정시 `world.time`, 시험용 `TulliusNovelist_Event` 발송, 아직 못 본 메뉴(Map·Dialogue·Main·RaceSex 등), 새 게임 또는 `coc` 시작.

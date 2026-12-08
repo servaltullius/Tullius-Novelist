@@ -1,6 +1,6 @@
 # Tullius Novelist (툴리우스 소설가)
 
-> 상태: **1단계 개발 중, 아직 배포 전**. 1단계 1-1 기록기(`recorder/`, 0.1.1)를 AE 1.6.1170에서 302회 실행까지 확인했고, 다음 단계(1-2 세부 활동 계층)를 계획 중입니다. 0단계 계측 플러그인(`probe/`, 0.0.13)은 동결했습니다.
+> 상태: **1단계 개발 중, 아직 배포 전**. 1단계 1-1 기록기(`recorder/`, 0.1.1)를 AE 1.6.1170에서 302회 실행까지 확인했습니다. 1-2a 기록기(0.2.0: 저널 문장, 장면 재료, 빠른 이동, 외부 사건 ModEvent)를 구현해 게임에서 확인하는 중이고, 그다음은 1-2b(피해 훅과 세부 활동)입니다. 0단계 계측 플러그인(`probe/`, 0.0.13)은 동결했습니다.
 
 평소처럼 스카이림을 하고 저장만 하면, 그동안의 모험을 AI가 장편 소설로 엮어 주는 Skyrim SE/AE용 SKSE 모드입니다. 완성된 장은 게임 안에서 책으로 읽습니다.
 
@@ -32,7 +32,7 @@
 
 ## English (short)
 
-Tullius Novelist is a Skyrim SE/AE SKSE plugin that records your playthrough in fine detail (combat, survival, stealth, trade, quests) along your save lineage, and lets the AI app you already subscribe to (Claude Code, Codex, Antigravity) turn it into a novel through a local MCP tool. Finished chapters are readable in game. Korean first, English next. Stage 1-1 recorder (`0.1.1`) is implemented and observed across 302 runs on AE 1.6.1170; stage 1-2 (detailed activity layer) is in planning.
+Tullius Novelist is a Skyrim SE/AE SKSE plugin that records your playthrough in fine detail (combat, survival, stealth, trade, quests) along your save lineage, and lets the AI app you already subscribe to (Claude Code, Codex, Antigravity) turn it into a novel through a local MCP tool. Finished chapters are readable in game. Korean first, English next. Stage 1-1 recorder (`0.1.1`) is implemented and observed across 302 runs on AE 1.6.1170. Stage 1-2a (`0.2.0`: journal text, scene data, fast travel, external ModEvent) is implemented and in in-game verification; stage 1-2b (damage hook and detailed activity) follows.
 
 ## 라이선스
 
