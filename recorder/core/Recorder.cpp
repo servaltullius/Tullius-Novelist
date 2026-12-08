@@ -136,6 +136,7 @@ namespace recorder
 		}
 		EnqueueLocked(run);
 		_run = run;
+		_detailAccepted.clear();
 		++_epoch;
 		_saveName.reset();
 	}
@@ -168,6 +169,37 @@ namespace recorder
 		}
 	}
 
+	void Recorder::RecordGapLocked(Kind a_kind, GapReason a_reason)
+	{
+		if (_gap.first && _gap.reason != a_reason) {
+			const auto limit = _options.queueBytes;
+			if (kItemBytes <= limit && _queuedBytes <= limit - kItemBytes) {
+				FlushGapLocked();
+			} else {
+				_gap.reason = GapReason::queue;
+			}
+		}
+		const auto seq = ++_run->head.point.cutoff;
+		if (!_gap.first) {
+			_gap.first = seq;
+			_gap.reason = a_reason;
+		}
+		_gap.last = seq;
+		++_gap.counts.at(static_cast<std::size_t>(a_kind));
+	}
+
+	void Recorder::RecordGap(std::uint64_t a_epoch, Kind a_kind, GapReason a_reason)
+	{
+		if (a_kind < Kind::baseline || a_kind >= Kind::count ||
+			a_reason < GapReason::queue || a_reason > GapReason::oversize) {
+			return;
+		}
+		std::lock_guard lock(_mutex);
+		if (_run && !_loading && a_epoch == _epoch) {
+			RecordGapLocked(a_kind, a_reason);
+		}
+	}
+
 	std::optional<std::uint64_t> Recorder::RecordEvent(std::uint64_t a_epoch, Event a_event,
 		BaselinePhase a_baselinePhase)
 	{
@@ -175,30 +207,48 @@ namespace recorder
 		const auto textBytes = a_event.body.capacity() + 1;
 		const auto priority = a_event.priority;
 		const auto max = _options.queueBytes;
-		const auto limit = priority == Class::low ? max / 2 :
-			priority == Class::normal ? (max / 10) * 7 + (max % 10) * 7 / 10 : max;
+		constexpr std::array tenths{ 10u, 7u, 5u, 3u };
+		const auto share = tenths.at(static_cast<std::size_t>(priority));
+		const auto limit = (max / 10) * share + (max % 10) * share / 10;
 		std::lock_guard lock(_mutex);
 		if (!_run || _loading || a_epoch != _epoch ||
 			(isBaseline && (_run->baseline || a_baselinePhase != _run->baselinePhase))) {
 			return std::nullopt;
 		}
 
-		auto& last = _run->head.point.cutoff;
-		const auto seq = last + 1;
 		const auto cost = kItemBytes + textBytes + (_gap.first ? kItemBytes : 0);
 		if (cost > limit || _queuedBytes > limit - cost) {
-			if (!_gap.first) {
-				_gap.first = seq;
-			}
-			_gap.last = seq;
-			++_gap.counts.at(static_cast<std::size_t>(a_event.kind));
-			last = seq;
+			RecordGapLocked(a_event.kind, GapReason::queue);
 			return std::nullopt;
 		}
 
-		const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - _options.started).count();
+		const auto now = Clock::now();
+		const auto limitedDetail = priority == Class::detail && _options.detailPerSec != 0;
+		if (limitedDetail) {
+			while (!_detailAccepted.empty() && now - _detailAccepted.front() >= 1s) {
+				_detailAccepted.pop_front();
+			}
+			if (_detailAccepted.size() >= std::max<std::size_t>(20, _options.detailPerSec)) {
+				RecordGapLocked(a_event.kind, GapReason::budget);
+				return std::nullopt;
+			}
+		}
+
+		auto& last = _run->head.point.cutoff;
+		const auto seq = last + 1;
+		const auto ms = std::chrono::duration<double, std::milli>(now - _options.started).count();
 		FlushGapLocked();
-		EnqueueLocked(QueuedEvent{ std::move(a_event), seq, ms }, textBytes);
+		if (limitedDetail) {
+			_detailAccepted.push_back(now);
+		}
+		try {
+			EnqueueLocked(QueuedEvent{ std::move(a_event), seq, ms }, textBytes);
+		} catch (...) {
+			if (limitedDetail) {
+				_detailAccepted.pop_back();
+			}
+			throw;
+		}
 		last = seq;
 		_run->baseline |= isBaseline;
 		return seq;
@@ -229,14 +279,17 @@ namespace recorder
 		return PendingSave{ _run->head, _saveName, now };
 	}
 
-	void Recorder::CompleteSave(PendingSave a_save, Clock::time_point a_started)
+	void Recorder::CompleteSave(PendingSave a_save, Clock::time_point a_started, double a_writeUs)
 	{
 		std::lock_guard lock(_mutex);
+		const auto elapsed = Clock::now() - a_started;
+		a_save.saveUs = std::chrono::duration<double, std::micro>(elapsed).count();
+		a_save.writeUs = a_writeUs;
+		Measure(Metric::save, elapsed);
 		if (_run && _run->head.point.run == a_save.head.point.run) {
 			const auto textBytes = a_save.name ? a_save.name->capacity() + 1 : 0;
 			EnqueueLocked(std::move(a_save), textBytes);
 		}
-		Measure(Metric::save, Clock::now() - a_started);
 	}
 
 	void Recorder::Measure(Metric a_metric, Clock::duration a_duration) noexcept
@@ -257,7 +310,8 @@ namespace recorder
 		constexpr std::array names{
 			"questStartStop", "questStatus", "questStage", "objective", "location", "discovered", "cleared", "cell",
 			"death", "bleedout", "level", "soul", "book", "skill", "spell.learned", "combat", "item",
-			"craft", "sleep", "wait", "menu", "poll", "save", "writeRecord"
+			"craft", "sleep", "wait", "menu", "poll", "save", "writeRecord", "fastTravel",
+			"quest.journal", "quest.instance", "equip", "external"
 		};
 		static_assert(names.size() == static_cast<std::size_t>(Metric::count));
 		std::string report = "{";
@@ -291,7 +345,13 @@ namespace recorder
 				names[i], total, percentile(50), percentile(95), percentile(99), max);
 		}
 		report += '}';
-		_store.Health(report, _queuePeak.load(std::memory_order_relaxed));
+		const auto& rejected = _diagnostics.externalRejected;
+		const auto diagnostics = std::format(
+			R"("journalMismatch":{},"journalDropped":{},"journalEmpty":{},"questTextMissing":{},"externalRejected":{{"oversize":{},"badJson":{},"badVersion":{},"badSchema":{}}})",
+			_diagnostics.journalMismatch.load(), _diagnostics.journalDropped.load(),
+			_diagnostics.journalEmpty.load(), _diagnostics.questTextMissing.load(),
+			rejected[0].load(), rejected[1].load(), rejected[2].load(), rejected[3].load());
+		_store.Health(report, _queuePeak.load(std::memory_order_relaxed), diagnostics);
 	}
 
 	void Recorder::Write(const Entry& a_entry)
@@ -321,8 +381,9 @@ namespace recorder
 					Hex(a_value.head.character), Name(a_value.by), Name(a_value.cosave), from, Timestamp(a_value.at))));
 			} else if constexpr (std::is_same_v<T, PendingSave>) {
 				if (_store.Open()) {
-					_store.Append(Line(std::format(R"({{"k":"save","cutoff":{},"name":{},"at":"{}")",
-						a_value.head.point.cutoff, Quote(a_value.name ? *a_value.name : ""), Timestamp(a_value.at))));
+					_store.Append(Line(std::format(R"({{"k":"save","cutoff":{},"name":{},"at":"{}","saveUs":{},"writeUs":{})",
+						a_value.head.point.cutoff, Quote(a_value.name ? *a_value.name : ""), Timestamp(a_value.at),
+						a_value.saveUs, a_value.writeUs)));
 					_store.Flush();
 				}
 				WriteHealth();
@@ -357,8 +418,8 @@ namespace recorder
 					}
 				}
 				counts += '}';
-				_store.Append(Line(std::format(R"({{"k":"gap","first":{},"last":{},"n":{})",
-					a_value.first, a_value.last, counts)));
+				_store.Append(Line(std::format(R"({{"k":"gap","first":{},"last":{},"n":{},"reason":"{}")",
+					a_value.first, a_value.last, counts, Name(a_value.reason))));
 			}
 		}, a_entry);
 	}

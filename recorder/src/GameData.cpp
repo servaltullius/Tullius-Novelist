@@ -6,24 +6,21 @@
 
 namespace recorder::plugin
 {
-	namespace
+	std::string Key(const RE::TESForm& a_form)
 	{
-		std::string Key(const RE::TESForm& a_form)
-		{
-			const auto id = a_form.GetFormID();
-			if (static_cast<const RE::TESForm*>(RE::PlayerCharacter::GetSingleton()) == &a_form) {
-				return "player";
-			}
-			if (a_form.IsDynamicForm()) {
-				return std::format("dyn:{:08X}", id);
-			}
-			const auto* file = a_form.GetFile(0);
-			if (!file) {
-				return std::format("id:{:08X}", id);
-			}
-			return std::format("{}:{:X}", probe::text::KeyText(CopyText(file->fileName, sizeof(file->fileName))),
-				a_form.GetLocalFormID());
+		const auto id = a_form.GetFormID();
+		if (static_cast<const RE::TESForm*>(RE::PlayerCharacter::GetSingleton()) == &a_form) {
+			return "player";
 		}
+		if (a_form.IsDynamicForm()) {
+			return std::format("dyn:{:08X}", id);
+		}
+		const auto* file = a_form.GetFile(0);
+		if (!file) {
+			return std::format("id:{:08X}", id);
+		}
+		return std::format("{}:{:X}", probe::text::KeyText(CopyText(file->fileName, sizeof(file->fileName))),
+			a_form.GetLocalFormID());
 	}
 
 	std::string CopyText(const char* a_pointer, std::size_t a_limit)
@@ -44,14 +41,19 @@ namespace recorder::plugin
 		return std::format("0x{:x}", a_value);
 	}
 
-	std::string CopyText(const RE::BSFixedString& a_text, std::size_t a_limit)
+	const char* StringAddress(const RE::BSFixedString& a_text) noexcept
 	{
 		// Event strings can outlive their pool entry. Copy only the stored address before reading it.
 		static_assert(std::is_standard_layout_v<RE::BSFixedString>);
 		static_assert(sizeof(RE::BSFixedString) == sizeof(const char*));
 		const char* data = nullptr;
 		std::memcpy(&data, &a_text, sizeof(data));
-		return CopyText(data, a_limit);
+		return data;
+	}
+
+	std::string CopyText(const RE::BSFixedString& a_text, std::size_t a_limit)
+	{
+		return CopyText(StringAddress(a_text), a_limit);
 	}
 
 	const RE::TESForm* LiveForm(const void* a_pointer)

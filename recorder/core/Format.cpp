@@ -47,7 +47,9 @@ namespace recorder
 		constexpr std::array names{
 			"baseline", "quest.completed", "quest.state", "quest.stage", "quest.objective",
 			"location", "discovered", "cleared", "cell", "death", "bleedout", "level", "soul",
-			"book", "skill", "spell.learned", "combat", "item", "craft", "party", "rest", "menu"
+			"book", "skill", "spell.learned", "combat", "item", "craft", "party", "rest", "menu",
+			"fastTravel", "quest.journal", "quest.instance", "world.time", "weather", "equip.snapshot",
+			"player.state", "external"
 		};
 		static_assert(names.size() == static_cast<std::size_t>(Kind::count));
 		return names.at(static_cast<std::size_t>(a_kind));
@@ -73,8 +75,14 @@ namespace recorder
 
 	std::string_view Name(Class a_class)
 	{
-		constexpr std::array names{ "critical", "normal", "low" };
+		constexpr std::array names{ "critical", "normal", "low", "detail" };
 		return names.at(static_cast<std::size_t>(a_class));
+	}
+
+	std::string_view Name(GapReason a_reason)
+	{
+		constexpr std::array names{ "queue", "budget", "oversize" };
+		return names.at(static_cast<std::size_t>(a_reason));
 	}
 
 	Record Encode(const Head& a_head)

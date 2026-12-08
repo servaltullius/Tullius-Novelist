@@ -1,6 +1,6 @@
 """Check an append-only Tullius Novelist store and optionally follow a save point."""
 import argparse
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import deque
 from dataclasses import dataclass, field
 import json
@@ -14,6 +14,7 @@ import zlib
 ID = re.compile(r"[0-9a-f]{32}")
 CRC = re.compile(rb'"([0-9a-f]{8})"}')
 MAX_UINT64 = (1 << 64) - 1
+QUEST_SUPPLEMENT_SOURCES = {"quest.journal": "quest.stage", "quest.instance": "quest.objective"}
 
 
 class Damage(ValueError):
@@ -80,9 +81,11 @@ class Run:
     character: str
     parents: list
     events: list = field(default_factory=list)
+    quest_sources: dict = field(default_factory=dict)
     gaps: list = field(default_factory=list)
     last: int = 0
     ended: bool = False
+    max_save_us: float = 0
 
 
 def read_header(row):
@@ -134,11 +137,22 @@ def add_row(run, row):
         if not finite_number(row.get("gt")):
             raise Damage("invalid event gt")
         if (not isinstance(row.get("d"), dict) or not isinstance(row.get("t"), str) or
-                row.get("c") not in ("critical", "normal", "low")):
+                row.get("c") not in ("critical", "normal", "low", "detail")):
             raise Damage("invalid event fields")
-        if "ref" in row and (not number(row["ref"], 1) or row["ref"] >= seq):
-            raise Damage("invalid supplement ref")
+        event_type = row["t"]
+        source_type = QUEST_SUPPLEMENT_SOURCES.get(event_type)
+        if "ref" in row or source_type is not None:
+            ref = row.get("ref")
+            if not number(ref, 1) or ref >= seq:
+                raise Damage("invalid supplement ref")
+            index = bisect_left(run.events, ref)
+            if index == len(run.events) or run.events[index] != ref:
+                raise Damage(f"ref {ref} does not point to an earlier event in this run")
+            if source_type is not None and run.quest_sources.get(ref) != source_type:
+                raise Damage(f"{event_type} ref {ref} must point to {source_type}")
         run.events.append(seq)
+        if event_type in QUEST_SUPPLEMENT_SOURCES.values():
+            run.quest_sources[seq] = event_type
         run.last = seq
     elif kind == "gap":
         lo, hi, counts = row.get("first"), row.get("last"), row.get("n")
@@ -146,7 +160,10 @@ def add_row(run, row):
                 not isinstance(counts, dict) or not counts or
                 any(not number(n, 1) for n in counts.values()) or sum(counts.values()) != hi - lo + 1):
             raise Damage("invalid gap bounds or counts")
-        run.gaps.append((lo, hi))
+        reason = row.get("reason", "queue")
+        if reason not in ("queue", "budget", "oversize"):
+            raise Damage("invalid gap reason")
+        run.gaps.append((lo, hi, reason))
         run.last = hi
     elif kind == "save":
         cutoff = row.get("cutoff")
@@ -156,6 +173,10 @@ def add_row(run, row):
             raise Damage("gap crosses save cutoff")
         if not isinstance(row.get("name"), str) or not isinstance(row.get("at"), str):
             raise Damage("invalid save metadata")
+        for metric in ("saveUs", "writeUs"):
+            if metric in row and (not finite_number(row[metric]) or math.copysign(1, row[metric]) < 0):
+                raise Damage(f"invalid save {metric}")
+        run.max_save_us = max(run.max_save_us, row.get("saveUs", 0))
     elif kind == "end":
         if not number(row.get("last")) or row["last"] != run.last:
             raise Damage("end last mismatch")
@@ -184,14 +205,14 @@ def read_run(path):
                         raise Damage("file name run ID does not match header")
                 else:
                     add_row(run, row)
-            except (ValueError, UnicodeError) as error:
+            except (ValueError, UnicodeError, RecursionError) as error:
                 raise Damage(f"{path.name}:{number_in_file}: {error}") from error
     # A process can die between creating the file and completing its first line.
     return run
 
 
 def cuts_gap(run, cutoff):
-    index = bisect_right(run.gaps, (cutoff, MAX_UINT64))
+    index = bisect_right(run.gaps, (cutoff + 1,))
     return index > 0 and cutoff < run.gaps[index - 1][1]
 
 
@@ -253,6 +274,7 @@ def read_store(root, allow_missing=False):
 
 def story(runs, point):
     events = 0
+    folded = rejected = 0
     segments = []
     ancestors = iter(())
     while point is not None:
@@ -263,16 +285,22 @@ def story(runs, point):
             gaps.append(f"gap {run_id}:1..{cutoff} (missing run)" if cutoff else f"gap {run_id}:0 (missing run)")
         else:
             events += bisect_right(run.events, cutoff)
-            for lo, hi in run.gaps:
+            for lo, hi, reason in run.gaps:
                 if lo > cutoff:
                     break
-                gaps.append(f"gap {run_id}:{lo}..{min(hi, cutoff)} (queue)")
+                hi = min(hi, cutoff)
+                if reason == "budget":
+                    folded += hi - lo + 1
+                elif reason == "oversize":
+                    rejected += hi - lo + 1
+                else:
+                    gaps.append(f"gap {run_id}:{lo}..{hi} (queue)")
             if run.last < cutoff:
                 gaps.append(f"gap {run_id}:{run.last + 1}..{cutoff} (missing tail)")
             ancestors = iter(run.parents)
         segments.append(gaps)
         point = next(ancestors, None)
-    return events, [gap for segment in reversed(segments) for gap in segment]
+    return events, [gap for segment in reversed(segments) for gap in segment], folded, rejected
 
 
 def warn_performance(root):
@@ -282,7 +310,8 @@ def warn_performance(root):
         for name, metrics in perf.items():
             if name == "save" and metrics["maxUs"] > 1000:
                 print(f"warning: save max {metrics['maxUs']} us > 1000 us", file=sys.stderr)
-            elif name not in {"save", "writeRecord", "poll", "quest.journal"} and metrics["p99us"] > 20:
+            elif name not in {"save", "writeRecord", "poll", "quest.journal", "quest.instance",
+                              "stat.baseline"} and metrics["p99us"] > 20:
                 print(f"warning: {name} p99 {metrics['p99us']} us > 20 us", file=sys.stderr)
     except FileNotFoundError:
         pass
@@ -291,6 +320,8 @@ def warn_performance(root):
 
 
 def main():
+    # A bounded 4096-byte external event can legitimately contain over 1000 nested containers.
+    sys.setrecursionlimit(max(sys.getrecursionlimit(), 4096))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("store", type=Path)
     parser.add_argument("--point", type=point_arg)
@@ -303,11 +334,14 @@ def main():
         print(f"damage: {error}", file=sys.stderr)
         return 1
     warn_performance(args.store)
+    max_save_us = max((run.max_save_us for run in runs.values()), default=0)
+    if max_save_us > 1000:
+        print(f"warning: recorded saveUs max {max_save_us} us > 1000 us", file=sys.stderr)
     if args.point is None:
         print(f"store OK: {len(runs)} runs")
         return 0
-    events, gaps = story(runs, args.point)
-    print(f"story: {events} events, {len(gaps)} gaps")
+    events, gaps, folded, rejected = story(runs, args.point)
+    print(f"story: {events} events, {len(gaps)} gaps, folded: {folded}, rejected: {rejected}")
     for gap in gaps:
         print(gap)
     return 2 if gaps else 0

@@ -8,6 +8,7 @@ namespace recorder::plugin
 {
 	std::string CopyText(const char* a_pointer, std::size_t a_limit = 1024);
 	std::string CopyText(const RE::BSFixedString& a_text, std::size_t a_limit = 1024);
+	const char* StringAddress(const RE::BSFixedString& a_text) noexcept;
 	std::string RawValue(std::uintptr_t a_value);
 	const RE::TESForm* LiveForm(const void* a_pointer);
 
@@ -19,6 +20,7 @@ namespace recorder::plugin
 	}
 
 	std::string Entity(const RE::TESForm& a_form);
+	std::string Key(const RE::TESForm& a_form);
 	double GameDays();
 
 	class Object

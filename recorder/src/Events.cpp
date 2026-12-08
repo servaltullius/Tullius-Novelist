@@ -1,5 +1,8 @@
+#include "External.h"
 #include "GameData.h"
+#include "QuestText.h"
 #include "Text.h"
+#include "World.h"
 
 #include <algorithm>
 #include <cstring>
@@ -22,8 +25,9 @@ namespace recorder::plugin
 				if (auto* recorder = ActiveRecorder(); recorder && a_event) {
 					Timing time(*recorder, M);
 					try {
-						const auto observed = recorder->Observe();
-						if (observed.active || std::is_same_v<E, RE::MenuOpenCloseEvent>) {
+						if constexpr (std::is_same_v<E, RE::MenuOpenCloseEvent> || std::is_same_v<E, SKSE::ModCallbackEvent>) {
+							Handler(*recorder, *a_event);
+						} else if (const auto observed = recorder->Observe(); observed.active) {
 							Handler(*recorder, observed, *a_event);
 						}
 					} catch (...) {
@@ -166,7 +170,10 @@ namespace recorder::plugin
 				body.Number("questId", e.formID);
 			}
 			body.Number("stage", e.stage).Number("item", e.itemIndex);
-			Emit(a_recorder, a_observed, Kind::questStage, Class::critical, std::move(body));
+			if (const auto seq = Emit(a_recorder, a_observed, Kind::questStage, Class::critical, std::move(body));
+				seq && quest) {
+				QueueQuestText(a_recorder, a_observed.epoch, *seq, e.formID, instance, JournalStage{ e.stage, e.itemIndex });
+			}
 		}
 
 		bool Displayed(RE::QUEST_OBJECTIVE_STATE a_state)
@@ -181,6 +188,7 @@ namespace recorder::plugin
 			std::array<std::byte, sizeof(RE::BGSQuestObjective)> bytes;
 			const RE::TESQuest* quest = nullptr;
 			std::uint32_t instance = 0;
+			bool substitutions = false;
 			Object body;
 			if (probe::text::CopyExact(e.objective, bytes.data(), bytes.size())) {
 				const RE::TESQuest* rawQuest = nullptr;
@@ -192,7 +200,9 @@ namespace recorder::plugin
 				quest = Checked<RE::TESQuest>(rawQuest);
 				instance = quest ? quest->currentInstanceID : 0;
 				body = QuestBody(quest, instance, rawQuest);
-				body.Number("index", index).Text("text", CopyText(rawText, 8192));
+				const auto text = CopyText(rawText, 8192);
+				substitutions = text.contains('<');
+				body.Number("index", index).Text("text", text);
 				if (quest && (Displayed(e.oldState) || Displayed(e.newState))) {
 					QuestVisible(a_observed, *quest, true);
 				}
@@ -200,7 +210,10 @@ namespace recorder::plugin
 				body.RawPointer("objective", e.objective);
 			}
 			body.Number("old", static_cast<int>(e.oldState)).Number("new", static_cast<int>(e.newState));
-			Emit(a_recorder, a_observed, Kind::questObjective, Class::critical, std::move(body));
+			if (const auto seq = Emit(a_recorder, a_observed, Kind::questObjective, Class::critical, std::move(body));
+				seq && quest && substitutions) {
+				QueueQuestText(a_recorder, a_observed.epoch, *seq, quest->GetFormID(), instance);
+			}
 		}
 
 		struct PlayerPlace
@@ -220,6 +233,19 @@ namespace recorder::plugin
 			return { cell, worldspace };
 		}
 
+		MenuState g_menus;
+		auto& g_travel = *new TravelOrigin;
+
+		void FastTravel(Recorder& a_recorder, const Observation& a_observed, const RE::TESFastTravelEndEvent& e)
+		{
+			Object body;
+			body.Number("hours", e.fastTravelEndHours);
+			if (const auto from = g_travel.Take(a_observed.epoch); !from.empty()) {
+				body.Raw("from", from);
+			}
+			Emit(a_recorder, a_observed, Kind::fastTravel, Class::critical, std::move(body));
+		}
+
 		void Location(Recorder& a_recorder, const Observation& a_observed, const RE::TESActorLocationChangeEvent& e)
 		{
 			auto* player = RE::PlayerCharacter::GetSingleton();
@@ -230,6 +256,9 @@ namespace recorder::plugin
 			}
 			if (!player || e.oldLoc == e.newLoc) {
 				return;
+			}
+			if (!g_menus.Observe().loading) {
+				g_travel.Move(a_observed.epoch);
 			}
 			Object body;
 			body.Form("old", Checked<RE::BGSLocation>(e.oldLoc), e.oldLoc)
@@ -286,6 +315,9 @@ namespace recorder::plugin
 			const auto position = Position(*cell, worldspace);
 			if (!g_cells.Changed(a_observed, position)) {
 				return;
+			}
+			if (!g_menus.Observe().loading) {
+				g_travel.Move(a_observed.epoch);
 			}
 			Object body;
 			body.Form("cell", cell).Flag("interior", position.interior).Form("worldspace", worldspace)
@@ -472,39 +504,85 @@ namespace recorder::plugin
 
 		void Baseline(Recorder& a_recorder, RE::PlayerCharacter& a_player, const Observation& a_observed);
 
-		MenuState g_menus;
+		enum class MenuId { main, race, map, loading };
+		constexpr std::array menuNames{
+			RE::MainMenu::MENU_NAME, RE::RaceSexMenu::MENU_NAME, RE::MapMenu::MENU_NAME, RE::LoadingMenu::MENU_NAME,
+			RE::DialogueMenu::MENU_NAME, RE::BarterMenu::MENU_NAME, RE::ContainerMenu::MENU_NAME,
+			RE::CraftingMenu::MENU_NAME, RE::LockpickingMenu::MENU_NAME, RE::SleepWaitMenu::MENU_NAME,
+			RE::Console::MENU_NAME, RE::GiftMenu::MENU_NAME
+		};
+		std::array<const char*, menuNames.size()> g_menuAddresses{};
+		const char* g_externalAddress{};
 
-		void Menu(Recorder& a_recorder, const Observation& a_observed, const RE::MenuOpenCloseEvent& e)
+		void Menu(Recorder& a_recorder, const RE::MenuOpenCloseEvent& e)
 		{
-			constexpr std::array names{
-				RE::MapMenu::MENU_NAME, RE::LoadingMenu::MENU_NAME, RE::DialogueMenu::MENU_NAME,
-				RE::BarterMenu::MENU_NAME, RE::ContainerMenu::MENU_NAME, RE::CraftingMenu::MENU_NAME,
-				RE::LockpickingMenu::MENU_NAME, RE::SleepWaitMenu::MENU_NAME, RE::Console::MENU_NAME,
-				RE::GiftMenu::MENU_NAME
-			};
-			const auto name = CopyText(e.menuName, 128);
-			if (name == RE::MainMenu::MENU_NAME) {
-				g_menus.Set(WorldMenu::main, e.opening);
-			} else if (name == RE::LoadingMenu::MENU_NAME) {
-				g_menus.Set(WorldMenu::loading, e.opening);
-			}
-			if (!a_observed.active) {
+			const auto address = StringAddress(e.menuName);
+			const auto it = std::ranges::find(g_menuAddresses, address);
+			if (!address || it == g_menuAddresses.end()) {
 				return;
 			}
-			if (name == RE::RaceSexMenu::MENU_NAME && !e.opening &&
-				a_recorder.CharacterMenuClosed(a_observed.epoch)) {
+			const auto index = static_cast<std::size_t>(it - g_menuAddresses.begin());
+			const auto menu = static_cast<MenuId>(index);
+			const auto observed = a_recorder.Observe();
+			if (menu == MenuId::main) {
+				g_menus.Set(WorldMenu::main, e.opening);
+				if (e.opening) {
+					g_travel.Take(observed.epoch);
+				}
+			} else if (menu == MenuId::loading) {
+				g_menus.Set(WorldMenu::loading, e.opening);
+				g_travel.Loading(observed.epoch, e.opening);
+			}
+			if (!observed.active) {
+				return;
+			}
+			if (menu == MenuId::race && !e.opening &&
+				a_recorder.CharacterMenuClosed(observed.epoch)) {
 				const auto current = a_recorder.Observe();
-				if (current.active && current.epoch == a_observed.epoch && !current.baseline) {
+				if (current.active && current.epoch == observed.epoch && !current.baseline) {
 					if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->Is3DLoaded()) {
 						Baseline(a_recorder, *player, current);
 					}
 				}
 				return;
 			}
-			if (std::ranges::find(names, name) != names.end()) {
+			if (menu == MenuId::map) {
+				std::string place;
+				if (auto* player = RE::PlayerCharacter::GetSingleton(); e.opening && player) {
+					place = Object{}.Form("location", player->GetCurrentLocation()).Form("cell", player->GetParentCell())
+						.Form("worldspace", player->GetWorldspace()).Finish();
+				}
+				// A fast travel can close the map just before its loading menu opens.
+				g_travel.Map(observed.epoch, e.opening, std::move(place));
+			}
+			if (index >= static_cast<std::size_t>(MenuId::map)) {
 				Object body;
-				body.Text("name", name).Flag("opening", e.opening);
-				Emit(a_recorder, a_observed, Kind::menu, Class::low, std::move(body));
+				body.Text("name", menuNames[index]).Flag("opening", e.opening);
+				Emit(a_recorder, observed, Kind::menu, Class::low, std::move(body));
+			}
+		}
+
+		void External(Recorder& a_recorder, const SKSE::ModCallbackEvent& e)
+		{
+			const auto address = StringAddress(e.eventName);
+			if (!address || address != g_externalAddress) {
+				return;
+			}
+			const auto* text = StringAddress(e.strArg);
+			if (const auto observed = a_recorder.Observe(); observed.active) {
+				RecordExternal(a_recorder, observed.epoch, GameDays(), e.numArg, text);
+			}
+		}
+
+		void Equip(Recorder&, const Observation& a_observed, const RE::TESEquipEvent& e)
+		{
+			const auto* actor = Checked<RE::Actor>(e.actor.get());
+			if (!PlayerSide(a_observed, actor)) {
+				return;
+			}
+			const auto* object = RE::TESForm::LookupByID(e.baseObject);
+			if (!object || !object->Is(RE::FormType::Book)) {
+				NoteEquipChange(a_observed, actor->GetFormID());
 			}
 		}
 
@@ -588,6 +666,12 @@ namespace recorder::plugin
 
 	void Poll(Recorder& a_recorder, RE::PlayerCharacter& a_player, const Observation& a_observed)
 	{
+		const auto menus = ObserveMenus();
+		if (!menus.loading && !menus.main) {
+			if (auto* ui = RE::UI::GetSingleton(); ui && !ui->GameIsPaused()) {
+				g_travel.Play(a_observed.epoch);
+			}
+		}
 		if (!a_observed.baseline) {
 			Baseline(a_recorder, a_player, a_observed);
 		}
@@ -604,10 +688,18 @@ namespace recorder::plugin
 			g_party.next = now + 10s;
 			Party(a_recorder, a_observed);
 		}
+		if (!menus.main && !menus.loading) {
+			PollScene(a_recorder, a_player, a_observed, KnownTeammates(a_observed.run));
+		}
 	}
 
 	void RegisterEvents()
 	{
+		// Hold a reference for the process lifetime, including teardown of the engine string pool.
+		for (std::size_t i = 0; i < menuNames.size(); ++i) {
+			g_menuAddresses[i] = StringAddress(*new RE::BSFixedString(menuNames[i]));
+		}
+		g_externalAddress = StringAddress(*new RE::BSFixedString("TulliusNovelist_Event"));
 		auto* holder = RE::ScriptEventSourceHolder::GetSingleton();
 		Add<RE::TESQuestStartStopEvent, Metric::questStartStop, QuestStartStop>(holder);
 		Add<RE::TESQuestStageEvent, Metric::questStage, QuestStage>(holder);
@@ -618,6 +710,9 @@ namespace recorder::plugin
 		Add<RE::TESContainerChangedEvent, Metric::item, Container>(holder);
 		Add<RE::TESSleepStopEvent, Metric::sleep, Rest<RE::TESSleepStopEvent>>(holder);
 		Add<RE::TESWaitStopEvent, Metric::wait, Rest<RE::TESWaitStopEvent>>(holder);
+		Add<RE::TESEquipEvent, Metric::equip, Equip>(holder);
+		Add<RE::TESFastTravelEndEvent, Metric::fastTravel, FastTravel>(
+			holder ? holder->GetEventSource<RE::TESFastTravelEndEvent>() : nullptr);
 		Add<RE::QuestStatus::Event, Metric::questStatus, QuestStatus>(RE::QuestStatus::GetEventSource());
 		Add<RE::ObjectiveState::Event, Metric::objective, Objective>(RE::ObjectiveState::GetEventSource());
 		Add<RE::LocationDiscovery::Event, Metric::discovered, Discovered>(RE::LocationDiscovery::GetEventSource());
@@ -629,5 +724,6 @@ namespace recorder::plugin
 		Add<RE::SpellsLearned::Event, Metric::spell, Spell>(RE::SpellsLearned::GetEventSource());
 		Add<RE::ItemCrafted::Event, Metric::craft, Craft>(RE::ItemCrafted::GetEventSource());
 		Add<RE::MenuOpenCloseEvent, Metric::menu, Menu>(RE::UI::GetSingleton());
+		Add<SKSE::ModCallbackEvent, Metric::external, External>(SKSE::GetModCallbackEventSource());
 	}
 }
