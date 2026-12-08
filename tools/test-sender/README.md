@@ -37,3 +37,11 @@
 
 - 컴파일: houseCARL `housecarl_compile_script`에 이 `.psc`를 주고 `import_dirs`를 `SKSE64 모드의 Scripts\Source;게임 폴더의 Source\Scripts` 순서로 준다. SKSE 판 `Form.psc`(그 안에 `SendModEvent`가 있음)가 바닐라 판보다 앞에 와야 한다.
 - ESP: houseCARL `housecarl_create_plugin`(ESL)으로 빈 플러그인을 만들고, `housecarl_create`로 효과와 능력을 만든 뒤, 효과를 같은 FormID로 다시 만들며 스크립트와 속성을 붙였다(서로를 가리켜서 두 번에 나눔).
+
+## 자동 시험
+
+같은 시험 모드에 자동 시험 부품이 들어 있다. 설계와 판정은 [docs/autotest-plan.md](../../docs/autotest-plan.md)에 있다.
+
+- `TNAutoTest.psc`(`Scripts/TNAutoTest.pex`): 시험 DLL이 부르는 Papyrus 전역 함수 모음. 상자, 시각·날씨, 무적·웅크리기, 장비, 시험 퀘스트, 송신 능력, 이동, 저장을 맡는다. 컴파일은 위 "다시 만들기"와 같은 import 경로로 한다.
+- `TNTestQuest`(ESP `000802`): 자동 시험의 저널·별칭 확인용 퀘스트. 유형 `Misc`, 별칭 `Hero`=플레이어, 10단계 저널 `TN autotest journal for <Alias=Hero>.`, 목표 10 `Meet <Alias=Hero>.`.
+- 시험 DLL `SKSE/Plugins/TulliusNovelistAutoTest.dll`은 `tools/autotest.ps1 arm`이 쓴 표식이 있을 때만 움직인다. 패키지는 CMake `package_autotest`가 만든다(`TulliusNovelistTest-<판>.zip`).
