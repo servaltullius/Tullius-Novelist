@@ -1,4 +1,5 @@
 #include "GameData.h"
+#include "FormKey.h"
 #include "Text.h"
 
 #include <cmath>
@@ -8,25 +9,51 @@ namespace recorder::plugin
 {
 	std::string Key(const RE::TESForm& a_form)
 	{
+#if TN_MENU_TRACE
+		MenuSubTimer format(&MenuTraceSignals::keyFormatNs);
+#endif
 		const auto id = a_form.GetFormID();
 		if (static_cast<const RE::TESForm*>(RE::PlayerCharacter::GetSingleton()) == &a_form) {
 			return "player";
 		}
 		if (a_form.IsDynamicForm()) {
-			return std::format("dyn:{:08X}", id);
+			return FormKey("dyn", id, true);
 		}
 		const auto* file = a_form.GetFile(0);
 		if (!file) {
-			return std::format("id:{:08X}", id);
+			return FormKey("id", id, true);
 		}
-		return std::format("{}:{:X}", probe::text::KeyText(CopyText(file->fileName, sizeof(file->fileName))),
-			a_form.GetLocalFormID());
+		// TESFile addresses and names stay valid until exit. Keep published prefixes alive
+		// even during static teardown, when sinks can still read them.
+		static auto& fileKeys = *new FileKeyCache<8192>;
+		const auto localId = a_form.GetLocalFormID();
+		std::string fallback;
+		const auto prefix = fileKeys.Get(file, fallback, [file] {
+#if TN_MENU_TRACE
+			MenuSubTimer fileTime(&MenuTraceSignals::keyFileNs, &MenuTraceSignals::keyFormatNs);
+#endif
+			const auto fileName = CopyText(file->fileName, sizeof(file->fileName));
+#if TN_MENU_TRACE
+			fileTime.Finish();
+#endif
+			return probe::text::KeyText(fileName);
+		});
+		return FormKey(prefix, localId);
 	}
 
 	std::string CopyText(const char* a_pointer, std::size_t a_limit)
 	{
 		std::string text;
+#if TN_MENU_TRACE
+		if (auto* trace = g_menuTraceSignals) {
+			++trace->copyCount;
+		}
+		MenuSubTimer copy(&MenuTraceSignals::copyNs);
+#endif
 		const auto read = probe::text::CopyCString(a_pointer, a_limit, text);
+#if TN_MENU_TRACE
+		copy.Finish();
+#endif
 		if (read == probe::text::Read::unreadable || read == probe::text::Read::unterminated) {
 			return {};
 		}
@@ -81,6 +108,12 @@ namespace recorder::plugin
 
 	std::string Entity(const RE::TESForm& a_form)
 	{
+#if TN_MENU_TRACE
+		MenuSubTimer entity(&MenuTraceSignals::entityNs);
+		if (auto* trace = g_menuTraceSignals) {
+			++trace->entityCount;
+		}
+#endif
 		auto key = Key(a_form);
 		if (const auto* actor = a_form.As<RE::Actor>(); actor && key != "player") {
 			if (const auto* base = actor->GetActorBase()) {
@@ -88,7 +121,16 @@ namespace recorder::plugin
 			}
 		}
 		const auto* ref = a_form.AsReference();
+#if TN_MENU_TRACE
+		Object body;
+		body.Text("key", key);
+		MenuSubTimer name(&MenuTraceSignals::nameNs);
+		const auto text = CopyText(ref ? ref->GetName() : a_form.GetName());
+		name.Finish();
+		return body.Text("name", text).Finish();
+#else
 		return Object{}.Text("key", key).Text("name", CopyText(ref ? ref->GetName() : a_form.GetName())).Finish();
+#endif
 	}
 
 	double GameDays()
@@ -97,20 +139,27 @@ namespace recorder::plugin
 		return calendar ? calendar->GetDaysPassed() : 0.0;
 	}
 
-	Object& Object::Raw(std::string_view a_key, std::string_view a_json)
+	void Object::Field(std::string_view a_key)
 	{
 		if (_json.size() > 1) {
 			_json += ',';
 		}
-		_json += Quote(a_key);
+		AppendQuoted(_json, a_key);
 		_json += ':';
+	}
+
+	Object& Object::Raw(std::string_view a_key, std::string_view a_json)
+	{
+		Field(a_key);
 		_json += a_json;
 		return *this;
 	}
 
 	Object& Object::Text(std::string_view a_key, std::string_view a_value)
 	{
-		return Raw(a_key, Quote(a_value));
+		Field(a_key);
+		AppendQuoted(_json, a_value);
+		return *this;
 	}
 
 	Object& Object::RawPointer(std::string_view a_key, const void* a_pointer)
@@ -133,7 +182,12 @@ namespace recorder::plugin
 
 	Object& Object::Number(std::string_view a_key, double a_value)
 	{
-		return Raw(a_key, std::isfinite(a_value) ? std::format("{}", a_value) : "null");
+		if (!std::isfinite(a_value)) {
+			return Raw(a_key, "null");
+		}
+		Field(a_key);
+		std::format_to(std::back_inserter(_json), "{}", a_value);
+		return *this;
 	}
 
 	std::string Object::Finish()

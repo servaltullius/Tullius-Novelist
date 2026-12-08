@@ -1,9 +1,12 @@
 #include "External.h"
 #include "Recorder.h"
+#include "../src/FormKey.h"
 #include "../src/PollState.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <barrier>
 #include <format>
 #include <fstream>
 #include <iostream>
@@ -11,6 +14,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <syncstream>
+#include <utility>
 #include <vector>
 #include <Windows.h>
 
@@ -86,6 +90,29 @@ namespace
 	{
 		return a_text.find(a_part) != std::string_view::npos;
 	}
+
+#if TN_MENU_TRACE
+	void MenuTraceRecording(const std::filesystem::path& a_root)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		MenuTraceSignals trace;
+		struct RestoreTrace
+		{
+			MenuTraceSignals* previous;
+			~RestoreTrace() { g_menuTraceSignals = previous; }
+		} const restore{ std::exchange(g_menuTraceSignals, &trace) };
+
+		recorder.NewGame();
+		Require(trace.woke, "menu trace did not record the first queue wake");
+		trace.phase = MenuPhase::observe;
+		const auto observed = recorder.Observe();
+		Require(observed.active, "traced observation was inactive");
+		trace.phase = MenuPhase::emit;
+		const Event menu{ Kind::menu, Class::low, 3.5, R"({"name":"MapMenu","opening":true})" };
+		Require(recorder.RecordEvent(observed.epoch, menu) == 1, "traced menu was not recorded");
+		Require(!recorder.RecordEvent(observed.epoch + 1, menu), "traced menu with the wrong epoch was recorded");
+	}
+#endif
 
 	void Condition1State(const std::filesystem::path& a_root)
 	{
@@ -883,39 +910,152 @@ namespace
 		store.Close();
 	}
 
+	void FormKeyMatchesFormat()
+	{
+		const std::string_view prefixes[]{ "", "Skyrim.esm", "100%25.esp", "한글.esp", "%C7%D1.esp",
+			std::string_view("a\0b", 3) };
+		const std::uint32_t ids[]{ 0, 1, 0xF, 0x10, 0xFF, 0x100, 0xFFF, 0x1000,
+			0xFFFFFF, 0x1000000, 0xFE000FFF, 0xFF000123, 0xFFFFFFFF };
+		for (const auto id : ids) {
+			for (const auto prefix : prefixes) {
+				Require(plugin::FormKey(prefix, id) == std::format("{}:{:X}", prefix, id),
+					"plugin form key changed bytes");
+			}
+			Require(plugin::FormKey("dyn", id, true) == std::format("dyn:{:08X}", id), "dynamic form key changed bytes");
+			Require(plugin::FormKey("id", id, true) == std::format("id:{:08X}", id), "fileless form key changed bytes");
+		}
+	}
+
+	void FileKeyCacheConcurrent()
+	{
+		constexpr std::size_t fileCount = 4;
+		constexpr std::size_t workerCount = 8;
+		const std::array<int, fileCount> files{};
+		const std::array<std::string_view, fileCount> prefixes{
+			"Skyrim.esm", "ExampleWithALongFilename.esp", "100%25.esl", "Update.esm"
+		};
+		plugin::FileKeyCache<fileCount> cache;
+		std::atomic_uint reads{};
+		const auto read = [&](std::size_t a_index) {
+			++reads;
+			return std::string(prefixes[a_index]);
+		};
+		std::array<std::array<std::string_view, fileCount>, workerCount> seen{};
+		std::barrier start(static_cast<std::ptrdiff_t>(workerCount));
+		std::array<std::jthread, workerCount> workers;
+		for (std::size_t worker = 0; worker < workerCount; ++worker) {
+			workers[worker] = std::jthread([&, worker] {
+				std::string fallback;
+				start.arrive_and_wait();
+				seen[worker][0] = cache.Get(&files[0], fallback, [&] { return read(0); });
+				for (std::size_t step = 0; step < fileCount - 1; ++step) {
+					const auto index = 1 + (worker + step) % (fileCount - 1);
+					seen[worker][index] = cache.Get(&files[index], fallback, [&] { return read(index); });
+				}
+			});
+		}
+		for (auto& worker : workers) {
+			worker.join();
+		}
+		const auto initialReads = reads.load();
+		Require(initialReads >= fileCount, "file key cache skipped a required read");
+		for (std::size_t index = 0; index < fileCount; ++index) {
+			std::string fallback;
+			const auto hit = cache.Get(&files[index], fallback, [&] { return read(index); });
+			Require(hit == prefixes[index], "file key cache returned the wrong prefix");
+			for (const auto& worker : seen) {
+				Require(worker[index] == hit && worker[index].data() == hit.data(),
+					"concurrent lookups did not return the same published prefix");
+			}
+		}
+		Require(reads == initialReads, "file key cache read again on a hit");
+	}
+
+	void FileKeyCacheFallback()
+	{
+		plugin::FileKeyCache<1> cache;
+		const int first = 1;
+		const int second = 2;
+		std::string fallback;
+		Require(cache.Get(&first, fallback, [] { return std::string{}; }).empty(),
+			"empty file name did not return an empty prefix");
+		Require(cache.Get(&first, fallback, [] { return std::string("First.esm"); }) == "First.esm",
+			"empty file name was cached");
+		Require(cache.Get(&second, fallback, [] { return std::string("Second.esm"); }) == "Second.esm",
+			"full file key cache did not use the uncached prefix");
+		Require(cache.Get(&second, fallback, [] { return std::string("SecondAgain.esm"); }) == "SecondAgain.esm",
+			"full file key cache retained an uncached prefix");
+		Require(cache.Get(&first, fallback, [] { return std::string{}; }) == "First.esm",
+			"full file key cache lost a published prefix");
+	}
+
+	void AppendQuotedMatchesQuote()
+	{
+		struct Sample
+		{
+			std::string_view text;
+			std::string_view quoted;
+		};
+		const Sample samples[]{
+			{ "", R"("")" },
+			{ R"(a"b\c)", R"("a\"b\\c")" },
+			{ std::string_view("a\0\b\f\n\r\t\x1F\x7F", 9), R"("a\u0000\u0008\u000c\n\r\t\u001f\u007f")" },
+			{ "\xC2\x80\xC2\x9F\xC2\xA0", "\"\\u0080\\u009f\xC2\xA0\"" },
+			{ "\xE2\x80\xA8\xE2\x80\xA9", R"("\u2028\u2029")" },
+			{ "한글\xF0\x9F\x98\x80", "\"한글\xF0\x9F\x98\x80\"" },
+			{ "\xFF\xC0\xAF\xED\xA0\x80", R"("\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd")" },
+			{ "\xE2\x80", R"("\ufffd\ufffd")" },
+			{ "\xE2!\x82", R"("\ufffd!\ufffd")" }
+		};
+		const std::string field = R"({"field":)";
+		for (const auto& sample : samples) {
+			auto json = field;
+			AppendQuoted(json, sample.text);
+			Require(json == field + Quote(sample.text), "append changed Quote output bytes");
+			Require(std::string_view(json).substr(field.size()) == sample.quoted, "quoted text changed legacy escape bytes");
+		}
+	}
+
 	void TravelOriginState()
 	{
 		const auto t0 = Clock::now();
 		recorder::plugin::TravelOrigin travel;
-		travel.Map(1, true, "origin", t0);
+		const plugin::TravelPlace origin{ 1, 2, 3 };
+		travel.Map(1, true, origin, t0);
 		travel.Map(1, false, {}, t0);
 		travel.Play(1, t0 + 200ms);
-		Require(travel.Take(1) == "origin", "short grace window after map close dropped origin prematurely");
-		travel.Map(1, true, "origin", t0);
+		Require(travel.Take(1) == origin, "short grace window after map close dropped origin prematurely");
+		travel.Map(1, true, origin, t0);
 		travel.Map(1, false, {}, t0);
 		travel.Play(1, t0 + 1100ms);
-		Require(travel.Take(1).empty(), "map-only visit retained a travel origin past grace window");
-		travel.Map(1, true, "origin", t0);
+		Require(!travel.Take(1), "map-only visit retained a travel origin past grace window");
+		travel.Map(1, true, origin, t0);
 		travel.Map(1, false, {}, t0);
 		travel.Move(1);
-		Require(travel.Take(1).empty(), "walk move without loading retained a travel origin");
-		travel.Map(1, true, "origin", t0);
+		Require(!travel.Take(1), "walk move without loading retained a travel origin");
+		travel.Map(1, true, origin, t0);
 		travel.Map(1, false, {}, t0);
 		travel.Loading(1, true, t0);
 		travel.Loading(1, false, t0 + 100ms);
 		travel.Move(1);
 		travel.Play(1, t0 + 500ms);
-		Require(travel.Take(1) == "origin" && travel.Take(1).empty(), "fast travel failed to preserve origin across load-close move");
-		travel.Map(1, true, "door origin", t0);
+		Require(travel.Take(1) == origin && !travel.Take(1), "fast travel failed to preserve origin across load-close move");
+		travel.Map(1, true, plugin::TravelPlace{ 4, 5, 6 }, t0);
 		travel.Map(1, false, {}, t0);
 		travel.Loading(1, true, t0);
 		travel.Loading(1, false, t0 + 100ms);
 		travel.Play(1, t0 + 2500ms);
-		Require(travel.Take(1).empty(), "non-fast-travel loading did not expire travel origin");
-		travel.Map(1, true, "old origin", t0);
-		Require(travel.Take(2).empty(), "new epoch reused a travel origin");
-		travel.Map(1, true, "stale origin", t0);
-		Require(travel.Take(2).empty(), "stale map event reopened a travel origin");
+		Require(!travel.Take(1), "non-fast-travel loading did not expire travel origin");
+		travel.Map(1, true, origin, t0);
+		Require(!travel.Take(2), "new epoch reused a travel origin");
+		travel.Map(1, true, origin, t0);
+		Require(!travel.Take(2), "stale map event reopened a travel origin");
+		travel.Map(2, true, plugin::TravelPlace{}, t0);
+		travel.Map(2, false, {}, t0);
+		travel.Play(2, t0 + 200ms);
+		Require(travel.Take(2) == plugin::TravelPlace{}, "captured place with all zero IDs was lost");
+		travel.Map(2, true, {}, t0);
+		Require(!travel.Take(2), "opening the map without a player created an origin");
 	}
 
 	void EquipScheduleState()
@@ -1083,8 +1223,15 @@ int wmain(int argc, wchar_t* argv[])
 		ExternalDepthAndNumbers(root / "external-depth-numbers");
 		ExternalSyntaxAndText(root / "external-syntax-text");
 		PublishRetry(root / "publish");
+		FormKeyMatchesFormat();
+		FileKeyCacheConcurrent();
+		FileKeyCacheFallback();
+		AppendQuotedMatchesQuote();
 		TravelOriginState();
 		EquipScheduleState();
+#if TN_MENU_TRACE
+		MenuTraceRecording(root / "menu-trace");
+#endif
 		return 0;
 	} catch (const std::exception& error) {
 		std::cerr << error.what() << '\n';

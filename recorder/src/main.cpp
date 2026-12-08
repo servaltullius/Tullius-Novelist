@@ -1,10 +1,14 @@
 #include "GameData.h"
 #include "Text.h"
+#if TN_MENU_TRACE
+#include "MenuTrace.h"
+#endif
 
 #include <charconv>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <mutex>
 #include <thread>
 #include <Windows.h>
 
@@ -113,6 +117,8 @@ namespace recorder::plugin
 			if (a_file.empty()) {
 				return;
 			}
+			static std::mutex mutex;
+			const std::lock_guard lock(mutex);
 			std::error_code error;
 			const auto size = std::filesystem::file_size(a_file, error);
 			constexpr auto limit = 64 * 1024;
@@ -352,6 +358,9 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 			std::move(korean) : std::move(english));
 		auto recorder = std::make_unique<Recorder>(Options{ std::move(settings.store), settings.queueBytes,
 			TN_RECORDER_VERSION, std::move(version), started, settings.detailPerSec });
+#if TN_MENU_TRACE
+		const auto traceLog = log;
+#endif
 		auto worker = std::jthread(Worker, recorder.get(), std::move(log));
 		g_notice = notice.get();
 		g_recorder.store(recorder.get());
@@ -368,6 +377,9 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		notice.release();
 		recorder.release();
 		worker.detach();
+#if TN_MENU_TRACE
+		StartMenuTrace(traceLog, Log);
+#endif
 		return true;
 	} catch (...) {
 		return false;

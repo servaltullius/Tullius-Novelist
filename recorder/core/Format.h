@@ -72,6 +72,8 @@ namespace recorder
 	Candidate Decode(std::uint32_t a_version, std::span<const std::byte> a_bytes);
 	std::uint32_t Crc32(std::string_view a_text);
 	std::string Line(std::string a_prefix);
+	// a_text must not overlap a_out.
+	void AppendQuoted(std::string& a_out, std::string_view a_text);
 	std::string Quote(std::string_view a_text);
 	std::string Timestamp(std::chrono::system_clock::time_point a_time);
 	std::string FileTimestamp(std::chrono::system_clock::time_point a_time);

@@ -11,6 +11,68 @@ namespace recorder
 {
 	using namespace std::chrono_literals;
 
+#if TN_MENU_TRACE
+	constinit thread_local MenuTraceSignals* g_menuTraceSignals{};
+
+	namespace
+	{
+		std::unique_lock<std::mutex> LockForMenuTrace(std::mutex& a_mutex)
+		{
+			std::unique_lock lock(a_mutex, std::defer_lock);
+			if (auto* trace = g_menuTraceSignals) {
+				if (lock.try_lock()) {
+					return lock;
+				}
+				trace->contendedPhases |= 1u << static_cast<unsigned>(trace->phase);
+			}
+			lock.lock();
+			return lock;
+		}
+
+		class RecordEventTrace
+		{
+		public:
+			RecordEventTrace() noexcept
+			{
+				if (_trace) {
+					_started = Clock::now();
+				}
+			}
+
+			void Lock(std::mutex& a_mutex)
+			{
+				const auto beforeLock = _trace ? Clock::now() : Clock::time_point{};
+				_lock = LockForMenuTrace(a_mutex);
+				if (_trace) {
+					_locked = Clock::now();
+					_trace->recordPreNs += MenuTraceNs(beforeLock - _started);
+					_trace->recordLockNs += MenuTraceNs(_locked - beforeLock);
+					_notifyBefore = _trace->notifyNs;
+				}
+			}
+
+			~RecordEventTrace()
+			{
+				if (_trace && _lock.owns_lock()) {
+					const auto beforeUnlock = Clock::now();
+					_lock.unlock();
+					const auto afterUnlock = Clock::now();
+					_trace->recordLockedNs += MenuTraceNs(beforeUnlock - _locked) -
+						(_trace->notifyNs - _notifyBefore);
+					_trace->recordPostNs += MenuTraceNs(afterUnlock - beforeUnlock);
+				}
+			}
+
+		private:
+			MenuTraceSignals* _trace{ g_menuTraceSignals };
+			std::unique_lock<std::mutex> _lock;
+			Clock::time_point _started;
+			Clock::time_point _locked;
+			std::int64_t _notifyBefore{};
+		};
+	}
+#endif
+
 	Recorder::Recorder(Options a_options, std::unique_ptr<RunFile> a_file) :
 		_options(std::move(a_options)), _store(_options.root, std::move(a_file), _status),
 		_writer(&Recorder::Writer, this)
@@ -96,7 +158,11 @@ namespace recorder
 
 	bool Recorder::CharacterMenuClosed(std::uint64_t a_epoch)
 	{
+#if TN_MENU_TRACE
+		const auto lock = LockForMenuTrace(_mutex);
+#else
 		std::lock_guard lock(_mutex);
+#endif
 		if (!_run || _loading || a_epoch != _epoch || _run->by != Start::newGame ||
 			_run->baselinePhase == BaselinePhase::finalized) {
 			return false;
@@ -108,7 +174,11 @@ namespace recorder
 
 	Observation Recorder::Observe() const
 	{
+#if TN_MENU_TRACE
+		const auto lock = LockForMenuTrace(_mutex);
+#else
 		std::lock_guard lock(_mutex);
+#endif
 		if (!_run) {
 			return { _epoch, false, {}, false, false };
 		}
@@ -155,9 +225,18 @@ namespace recorder
 	void Recorder::EnqueueLocked(Entry a_entry, std::size_t a_extraBytes)
 	{
 		const auto bytes = kItemBytes + a_extraBytes;
+#if TN_MENU_TRACE
+		const bool wasEmpty = g_menuTraceSignals && _queue.empty();
+#endif
 		_queue.push_back({ std::move(a_entry), bytes });
 		_queuedBytes += bytes;
 		_queuePeak.store(std::max(_queuedBytes, _queuePeak.load(std::memory_order_relaxed)), std::memory_order_relaxed);
+#if TN_MENU_TRACE
+		if (wasEmpty) {
+			g_menuTraceSignals->woke = true;
+		}
+		MenuSubTimer notify(&MenuTraceSignals::notifyNs);
+#endif
 		_ready.notify_one();
 	}
 
@@ -203,6 +282,9 @@ namespace recorder
 	std::optional<std::uint64_t> Recorder::RecordEvent(std::uint64_t a_epoch, Event a_event,
 		BaselinePhase a_baselinePhase)
 	{
+#if TN_MENU_TRACE
+		RecordEventTrace trace;
+#endif
 		const auto isBaseline = a_event.kind == Kind::baseline;
 		const auto textBytes = a_event.body.capacity() + 1;
 		const auto priority = a_event.priority;
@@ -210,7 +292,11 @@ namespace recorder
 		constexpr std::array tenths{ 10u, 7u, 5u, 3u };
 		const auto share = tenths.at(static_cast<std::size_t>(priority));
 		const auto limit = (max / 10) * share + (max % 10) * share / 10;
+#if TN_MENU_TRACE
+		trace.Lock(_mutex);
+#else
 		std::lock_guard lock(_mutex);
+#endif
 		if (!_run || _loading || a_epoch != _epoch ||
 			(isBaseline && (_run->baseline || a_baselinePhase != _run->baselinePhase))) {
 			return std::nullopt;

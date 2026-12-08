@@ -154,6 +154,13 @@ namespace recorder
 		return a_prefix;
 	}
 
+	void AppendQuoted(std::string& a_out, std::string_view a_text)
+	{
+		a_out += '"';
+		probe::text::AppendJsonEscape(a_out, a_text);
+		a_out += '"';
+	}
+
 	std::string Quote(std::string_view a_text)
 	{
 		return "\"" + probe::text::JsonEscape(a_text) + '"';

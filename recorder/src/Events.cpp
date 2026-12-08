@@ -3,6 +3,9 @@
 #include "QuestText.h"
 #include "Text.h"
 #include "World.h"
+#if TN_MENU_TRACE
+#include "MenuTrace.h"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -16,22 +19,43 @@ namespace recorder::plugin
 		using Ctrl = RE::BSEventNotifyControl;
 		using namespace std::chrono_literals;
 
+#if TN_MENU_TRACE
+		void TraceInactiveMenu(MenuTraceSample& a_trace, const RE::MenuOpenCloseEvent& a_event) noexcept;
+#endif
+
 		template <class E, Metric M, auto Handler>
 		class Sink final : public RE::BSTEventSink<E>
 		{
 		public:
 			Ctrl ProcessEvent(const E* a_event, RE::BSTEventSource<E>*) noexcept override
 			{
-				if (auto* recorder = ActiveRecorder(); recorder && a_event) {
-					Timing time(*recorder, M);
-					try {
-						if constexpr (std::is_same_v<E, RE::MenuOpenCloseEvent> || std::is_same_v<E, SKSE::ModCallbackEvent>) {
-							Handler(*recorder, *a_event);
-						} else if (const auto observed = recorder->Observe(); observed.active) {
-							Handler(*recorder, observed, *a_event);
+#if TN_MENU_TRACE
+				if constexpr (std::is_same_v<E, RE::MenuOpenCloseEvent>) {
+					MenuTraceCall trace;
+					if (auto* recorder = ActiveRecorder(); recorder && a_event) {
+						Timing time(*recorder, M, trace.Wall());
+						try {
+							Handler(*recorder, *a_event, trace.Sample());
+						} catch (...) {
+							CallbackError();
 						}
-					} catch (...) {
-						CallbackError();
+					} else if (a_event && trace.Sample()) {
+						TraceInactiveMenu(*trace.Sample(), *a_event);
+					}
+				} else
+#endif
+				{
+					if (auto* recorder = ActiveRecorder(); recorder && a_event) {
+						Timing time(*recorder, M);
+						try {
+							if constexpr (std::is_same_v<E, RE::MenuOpenCloseEvent> || std::is_same_v<E, SKSE::ModCallbackEvent>) {
+								Handler(*recorder, *a_event);
+							} else if (const auto observed = recorder->Observe(); observed.active) {
+								Handler(*recorder, observed, *a_event);
+							}
+						} catch (...) {
+							CallbackError();
+						}
 					}
 				}
 				return Ctrl::kContinue;
@@ -53,10 +77,28 @@ namespace recorder::plugin
 			}
 		}
 
+#if TN_MENU_TRACE
+		double EmitGameDays()
+		{
+			MenuSubTimer gameDays(&MenuTraceSignals::gameDaysNs);
+			return GameDays();
+		}
+
+		std::optional<std::uint64_t> Emit(Recorder& a_recorder, const Observation& a_observed,
+			Kind a_kind, Class a_class, std::string a_body)
+		{
+			return a_recorder.RecordEvent(a_observed.epoch, { a_kind, a_class, EmitGameDays(), std::move(a_body) });
+		}
+#endif
+
 		std::optional<std::uint64_t> Emit(Recorder& a_recorder, const Observation& a_observed,
 			Kind a_kind, Class a_class, Object a_body)
 		{
+#if TN_MENU_TRACE
+			return a_recorder.RecordEvent(a_observed.epoch, { a_kind, a_class, EmitGameDays(), a_body.Finish() });
+#else
 			return a_recorder.RecordEvent(a_observed.epoch, { a_kind, a_class, GameDays(), a_body.Finish() });
+#endif
 		}
 
 		std::mutex g_teammatesMutex;
@@ -240,8 +282,12 @@ namespace recorder::plugin
 		{
 			Object body;
 			body.Number("hours", e.fastTravelEndHours);
-			if (const auto from = g_travel.Take(a_observed.epoch); !from.empty()) {
-				body.Raw("from", from);
+			if (const auto from = g_travel.Take(a_observed.epoch)) {
+				const auto* location = from->location ? RE::TESForm::LookupByID<RE::BGSLocation>(from->location) : nullptr;
+				const auto* cell = from->cell ? RE::TESForm::LookupByID<RE::TESObjectCELL>(from->cell) : nullptr;
+				const auto* worldspace = from->worldspace ?
+					RE::TESForm::LookupByID<RE::TESWorldSpace>(from->worldspace) : nullptr;
+				body.Raw("from", Object{}.Form("location", location).Form("cell", cell).Form("worldspace", worldspace).Finish());
 			}
 			Emit(a_recorder, a_observed, Kind::fastTravel, Class::critical, std::move(body));
 		}
@@ -514,50 +560,118 @@ namespace recorder::plugin
 		std::array<const char*, menuNames.size()> g_menuAddresses{};
 		const char* g_externalAddress{};
 
-		void Menu(Recorder& a_recorder, const RE::MenuOpenCloseEvent& e)
+#if TN_MENU_TRACE
+		void TraceInactiveMenu(MenuTraceSample& a_trace, const RE::MenuOpenCloseEvent& a_event) noexcept
 		{
+			MenuPhaseTimer lookup(&a_trace, MenuPhase::lookup);
+			const auto address = StringAddress(a_event.menuName);
+			const auto it = std::ranges::find(g_menuAddresses, address);
+			lookup.Finish();
+			a_trace.address = address;
+			a_trace.opening = a_event.opening;
+			if (address && it != g_menuAddresses.end()) {
+				a_trace.name = menuNames[static_cast<std::size_t>(it - g_menuAddresses.begin())];
+			}
+		}
+
+		void Menu(Recorder& a_recorder, const RE::MenuOpenCloseEvent& e, MenuTraceSample* a_trace)
+#else
+		void Menu(Recorder& a_recorder, const RE::MenuOpenCloseEvent& e)
+#endif
+		{
+#if TN_MENU_TRACE
+			MenuPhaseTimer lookup(a_trace, MenuPhase::lookup);
+#endif
 			const auto address = StringAddress(e.menuName);
 			const auto it = std::ranges::find(g_menuAddresses, address);
+#if TN_MENU_TRACE
+			lookup.Finish();
+			if (a_trace) {
+				a_trace->address = address;
+				a_trace->opening = e.opening;
+			}
+#endif
 			if (!address || it == g_menuAddresses.end()) {
 				return;
 			}
 			const auto index = static_cast<std::size_t>(it - g_menuAddresses.begin());
 			const auto menu = static_cast<MenuId>(index);
+#if TN_MENU_TRACE
+			if (a_trace) {
+				a_trace->name = menuNames[index];
+			}
+			MenuPhaseTimer observe(a_trace, MenuPhase::observe);
+#endif
 			const auto observed = a_recorder.Observe();
+#if TN_MENU_TRACE
+			observe.Finish();
+			if (a_trace) {
+				a_trace->active = observed.active;
+			}
+#endif
 			if (menu == MenuId::main) {
+#if TN_MENU_TRACE
+				MenuPhaseTimer state(a_trace, MenuPhase::state);
+#endif
 				g_menus.Set(WorldMenu::main, e.opening);
 				if (e.opening) {
 					g_travel.Take(observed.epoch);
 				}
 			} else if (menu == MenuId::loading) {
+#if TN_MENU_TRACE
+				MenuPhaseTimer state(a_trace, MenuPhase::state);
+#endif
 				g_menus.Set(WorldMenu::loading, e.opening);
 				g_travel.Loading(observed.epoch, e.opening);
 			}
 			if (!observed.active) {
 				return;
 			}
-			if (menu == MenuId::race && !e.opening &&
-				a_recorder.CharacterMenuClosed(observed.epoch)) {
-				const auto current = a_recorder.Observe();
-				if (current.active && current.epoch == observed.epoch && !current.baseline) {
-					if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->Is3DLoaded()) {
-						Baseline(a_recorder, *player, current);
+			if (menu == MenuId::race && !e.opening) {
+#if TN_MENU_TRACE
+				MenuPhaseTimer baseline(a_trace, MenuPhase::baseline);
+#endif
+				if (a_recorder.CharacterMenuClosed(observed.epoch)) {
+					const auto current = a_recorder.Observe();
+					if (current.active && current.epoch == observed.epoch && !current.baseline) {
+						if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->Is3DLoaded()) {
+							Baseline(a_recorder, *player, current);
+						}
 					}
+					return;
 				}
-				return;
 			}
 			if (menu == MenuId::map) {
-				std::string place;
+				std::optional<TravelPlace> place;
 				if (auto* player = RE::PlayerCharacter::GetSingleton(); e.opening && player) {
-					place = Object{}.Form("location", player->GetCurrentLocation()).Form("cell", player->GetParentCell())
-						.Form("worldspace", player->GetWorldspace()).Finish();
+#if TN_MENU_TRACE
+					MenuPhaseTimer placeTime(a_trace, MenuPhase::place);
+#endif
+					const auto formId = [](const RE::TESForm* a_form) { return a_form ? a_form->GetFormID() : 0; };
+					place = TravelPlace{ formId(player->GetCurrentLocation()), formId(player->GetParentCell()),
+						formId(player->GetWorldspace()) };
 				}
 				// A fast travel can close the map just before its loading menu opens.
-				g_travel.Map(observed.epoch, e.opening, std::move(place));
+#if TN_MENU_TRACE
+				MenuPhaseTimer state(a_trace, MenuPhase::state);
+#endif
+				g_travel.Map(observed.epoch, e.opening, place);
 			}
 			if (index >= static_cast<std::size_t>(MenuId::map)) {
+#if TN_MENU_TRACE
+				MenuPhaseTimer emitTime(a_trace, MenuPhase::emit);
+				MenuSubTimer bodyTime(&MenuTraceSignals::emitBodyNs);
+#endif
 				Object body;
 				body.Text("name", menuNames[index]).Flag("opening", e.opening);
+#if TN_MENU_TRACE
+				if (a_trace) {
+					auto json = body.Finish();
+					bodyTime.Finish();
+					a_trace->emitted = Emit(a_recorder, observed, Kind::menu, Class::low, std::move(json)).has_value();
+					return;
+				}
+#endif
 				Emit(a_recorder, observed, Kind::menu, Class::low, std::move(body));
 			}
 		}

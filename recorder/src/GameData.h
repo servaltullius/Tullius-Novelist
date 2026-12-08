@@ -3,6 +3,7 @@
 #include "Plugin.h"
 
 #include <format>
+#include <iterator>
 
 namespace recorder::plugin
 {
@@ -36,12 +37,15 @@ namespace recorder::plugin
 		template <std::integral T>
 		Object& Number(std::string_view a_key, T a_value)
 		{
-			return Raw(a_key, std::format("{}", a_value));
+			Field(a_key);
+			std::format_to(std::back_inserter(_json), "{}", a_value);
+			return *this;
 		}
 
 		std::string Finish();
 
 	private:
+		void Field(std::string_view a_key);
 		std::string _json{ "{" };
 	};
 }

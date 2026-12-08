@@ -182,56 +182,66 @@ namespace probe::text
 		return true;
 	}
 
-	std::string JsonEscape(std::string_view a_text)
+	void AppendJsonEscape(std::string& a_out, std::string_view a_text)
 	{
-		std::string result;
-		result.reserve(a_text.size() + 8);
+		const auto appendControl = [&a_out](unsigned a_byte) {
+			constexpr char digits[] = "0123456789abcdef";
+			const char escape[]{ '\\', 'u', '0', '0', digits[a_byte >> 4], digits[a_byte & 0xF] };
+			a_out.append(escape, sizeof(escape));
+		};
 		for (std::size_t pos = 0; pos < a_text.size();) {
 			const auto c = static_cast<unsigned char>(a_text[pos]);
 			if (c >= 0x80) {
 				const auto length = Utf8SequenceLength(a_text, pos);
 				if (length == 0) {
-					result += "\\ufffd";
+					a_out += "\\ufffd";
 					++pos;
 					continue;
 				}
 				const auto second = static_cast<unsigned char>(a_text[pos + 1]);
 				if (length == 2 && c == 0xC2 && second < 0xA0) {
-					result += std::format("\\u{:04x}", static_cast<unsigned>(second));  // C1 control
+					appendControl(second);  // C1 control
 				} else if (length == 3 && c == 0xE2 && second == 0x80 &&
 						   (static_cast<unsigned char>(a_text[pos + 2]) == 0xA8 || static_cast<unsigned char>(a_text[pos + 2]) == 0xA9)) {
-					result += static_cast<unsigned char>(a_text[pos + 2]) == 0xA8 ? "\\u2028" : "\\u2029";
+					a_out += static_cast<unsigned char>(a_text[pos + 2]) == 0xA8 ? "\\u2028" : "\\u2029";
 				} else {
-					result.append(a_text.substr(pos, length));
+					a_out.append(a_text.substr(pos, length));
 				}
 				pos += length;
 				continue;
 			}
 			switch (c) {
 			case '"':
-				result += "\\\"";
+				a_out += "\\\"";
 				break;
 			case '\\':
-				result += "\\\\";
+				a_out += "\\\\";
 				break;
 			case '\n':
-				result += "\\n";
+				a_out += "\\n";
 				break;
 			case '\r':
-				result += "\\r";
+				a_out += "\\r";
 				break;
 			case '\t':
-				result += "\\t";
+				a_out += "\\t";
 				break;
 			default:
 				if (c < 0x20 || c == 0x7F) {
-					result += std::format("\\u{:04x}", static_cast<unsigned>(c));
+					appendControl(c);
 				} else {
-					result += static_cast<char>(c);
+					a_out += static_cast<char>(c);
 				}
 			}
 			++pos;
 		}
+	}
+
+	std::string JsonEscape(std::string_view a_text)
+	{
+		std::string result;
+		result.reserve(a_text.size() + 8);
+		AppendJsonEscape(result, a_text);
 		return result;
 	}
 
