@@ -1,0 +1,301 @@
+# 1단계 1-2 기록기 구현 계획
+
+- 판: 2 (2026-12-08). **계획 단계(구현 전)**. 새 컨텍스트 독립 감사(8장) 지적 17건과 시험 맹점을 반영했다.
+- 근거: [stage1-plan.md](stage1-plan.md)(판 5, 1-1 실측 완료), [design-draft.md](design-draft.md)(v0.7.1) 4장·8장·9장·12장, [activity-catalog.md](activity-catalog.md)(v0.3.7) 17절, [stage0-results.md](stage0-results.md) B·C·F·N~R절.
+- 대상: `TulliusNovelist.dll` **0.2.0 (1-2a)** 및 **0.3.0 (1-2b)**. 이 문서와 [design-draft.md](design-draft.md)가 다르면 이 문서가 우선한다(7장).
+
+---
+
+## 1. 불변식과 단계 나누기
+
+1-1([stage1-plan.md](stage1-plan.md) 2~5장)에서 확정한 핵심 불변식을 **그대로 유지**한다.
+
+1. **실행(run)당 append-only 파일 1개**: 끝에 덧붙이기만 한다. 닫은 파일을 다시 열거나, 이름을 바꾸거나, 지우지 않는다.
+2. **co-save 하위 호환**: `TNVL`/`HEAD` 판 1(232바이트)을 바꾸지 않는다. 0.1.0·0.1.1에서 만든 세이브와 저장소를 그대로 이어 읽는다.
+3. **저장 콜백 무대기**: 단일 mutex에서 메타데이터를 복사하고 잠금을 푼 뒤 `WriteRecord`만 호출한다. writer나 디스크를 기다리지 않는다.
+4. **DLL은 자기 기록을 읽지 않는다**: 복구·봉인·조우 해석은 2단계 EXE 몫이다.
+5. **조용한 유실 금지**: 큐 포화나 예산 초과로 버린 사건도 `seq`를 쓰고 `gap`으로 정확히 덮는다.
+
+1-2는 위험 반경이 다른 두 단계로 나눠 구현·실기 검증한다.
+
+| 단계 | 판 | 범위 | 핵심 검증 |
+|---|---|---|---|
+| **1-2a (기반·누락·장면·저널·ModEvent)** | `0.2.0` | 1-1 결함 보완(저장 콜백 계측 보존, `menu` p99 최적화, `Store::Publish` 재시도), `detail` 등급과 초당 예산, `fastTravel`, 저널 보충(`quest.journal`·`quest.instance`), 장면 재료(`world.time`·`weather`·`equip.snapshot` + `TESEquipEvent` 최소 트리거·상태 폴링), 외부 사건 `TulliusNovelist_Event`, `check_store.py` 확장 | 훅 없는 순수 확장. 저장 콜백 시간 실측(≤1ms), `menu` p99 ≤20µs, 저널·별칭·빠른 이동·장비 재스냅샷·외부 사건 실기 대조 |
+| **1-2b (세부 활동·피해 훅·압축 판정)** | `0.3.0` | `HandleHealthDamage` 세 vtable 훅 + DoT 5초 묶기 + 위기/큰 피해 승격, 전투·행동 싱크(`TESHitEvent`·패링·치명타·활·주문·외침·효과), 플레이어+적(≤32) 애니메이션 그래프 + 변신 재부착 + 적 개체 매핑, 소모품·거래(`BarterMenu`/`MenuTopicManager`)·범죄·생활 문맥, 어댑터 진단, **4시간 실측 후 압축 여부 판정** | Calamity·TrueHUD 공존, 10명 이상 전투 p99·프레임당 싱크 합계·시간당 용량 실측, **대형 모드팩 4시간 CTD 0** |
+
+---
+
+## 2. 1-2a (`0.2.0`): 코어 보완과 1-1 누락 해소
+
+### 2.1 저장 콜백 시간 보존 (`health.json` 덮어쓰기 문제 해결)
+
+- **원인**: `Recorder.cpp`의 `_perf`는 프로세스 시작마다 0으로 초기화되어 `health.json`을 덮어쓴다. 저장하지 않은 실행이 한 번만 뒤에 오면 이전 실행의 `save`/`writeRecord` 측정치가 소실된다(1-1 실측에서 89회 저장에도 `n: 0` 미측정).
+- **결정**: DLL이 기존 `health.json`을 읽는 방식(불변식 4 위배) 대신, **`k:"save"` 줄 자체에 해당 저장의 측정치를 함께 남긴다**.
+  - `Recorder::Save`에서 `WriteRecord` 직전·직후로 `writeUs`를 재고 `CompleteSave(std::move(*pending), a_started, writeUs)`로 넘긴다.
+  - `CompleteSave`는 **두 번째 `_mutex` 잠금을 잡은 직후(`EnqueueLocked` 직전)** `Clock::now() - a_started`로 `saveUs`를 계산해 `PendingSave`에 채운다(두 번째 잠금 경합까지 포함).
+  - JSONL 형식: `{"k":"save","cutoff":…,"name":…,"at":…,"saveUs":2.4,"writeUs":1.1,"crc":"…"}` (`saveUs`, `writeUs`는 선택 필드, 유한한 0 이상 실수).
+  - `WriteRecord`가 실패해 `k:"save"` 줄을 쓰지 않는 경우에는 `TulliusNovelist.log`의 `"Co-save WriteRecord failures"` 줄에 마지막 실패 콜백 시간(µs)을 함께 남긴다.
+  - `health.json`은 현재 프로세스 누적 진단용으로 유지한다(스키마 1 유지).
+  - `tools/check_store.py`: 기존 0.1.0·0.1.1의 `save` 줄(필드 없음)을 계속 통과시키고, `saveUs`/`writeUs`가 있으면 유한한 0 이상 수인지 검증하며(음수·비유한·비숫자는 손상 `rc=1`), 모든 `save` 줄의 `saveUs` 최댓값이 `1000µs`를 넘으면 경고를 낸다.
+
+### 2.2 `menu` 싱크 p99 최적화 (21.8µs → ≤20µs)
+
+- **원인**: `recorder/src/Events.cpp`의 `Menu` 처리기가 관심 없는 메뉴(HUD, Fader 등)마다 `CopyText(e.menuName, 128)`으로 `ReadProcessMemory`와 문자열 할당을 수행한다.
+- **결정**: `kDataLoaded` 이후 관심 메뉴 **12개**(`Main Menu`, `RaceSex Menu` + 기록 대상 10개; `Loading Menu`는 기록 대상 10개에 포함)의 `RE::BSFixedString`을 **`*new RE::BSFixedString(...)`로 의도적 누수 할당**해 영구 인터닝한다(프로세스 종료 시 `BSStringPool` 해제 뒤 소멸자가 도는 종료 CTD를 차단, `Events.cpp:59-60`·`main.cpp:354-357`과 같은 원칙).
+  - 초기화 때 각 `BSFixedString` 내부의 `_data` raw 포인터를 `memcpy`로 꺼내 고정 테이블에 둔다(`GameData.cpp:47-55`와 동일).
+  - `Menu` 싱크 첫머리에서는 `e.menuName`에서 `memcpy`로 raw 주소(`uintptr_t`)만 꺼내(역참조·`operator==`·`.c_str()` 호출 금지) 12개 포인터와 비교한다.
+  - 일치하는 메뉴만 사전 상수 문자열을 사용해 `ReadProcessMemory`·동적 할당 없이 처리하고, 불일치(관심 없는 메뉴 및 깨진 포인터)는 즉시 반환한다.
+  - **검증 게이트**: 0.2.0 첫 실기 실행에서 기록 대상 10종 메뉴와 `Main Menu`·`Loading Menu`·`RaceSex Menu` 전환이 0.1.1과 동일하게 잡히는지 대조한다(확인 전까지 미확인).
+
+### 2.3 `Store::Publish` 짧은 재시도
+
+- [design-draft.md](design-draft.md) 6.4의 파일 규약과 맞춰, `Store.cpp`의 `Publish`(`store.json`, `health.json`)에서 `MoveFileExW`가 `ERROR_SHARING_VIOLATION` 또는 `ERROR_ACCESS_DENIED`로 실패하면 writer 스레드에서만 최대 3회 짧은 대기(20ms, 50ms, 100ms) 후 재시도한다.
+- 게임 스레드(저장 콜백·싱크)에서는 호출되지 않으므로 게임 지연이 없다. 실행 JSONL 파일의 `Open`/`Append`/`Flush`는 즉시 실패 처리(1-1 4.4장)를 유지한다.
+
+### 2.4 `detail` 등급, 초당 예산, 통합 `gap`과 `check_store.py` 갱신 (`recorder/core`)
+
+- `Class`에 `detail`을 추가한다(`critical`, `normal`, `low`, `detail`).
+- **큐 바이트 상한 비율**: `detail` 30%, `low` 50%, `normal` 70%, `critical` 100%(기존 3등급 비율 유지).
+- **초당 예산(D7)**: INI `[General] DetailPerSec` (기본 `200`, 최소 `20`, `0`이면 무제한).
+  - `detail` 사건은 **큐 바이트 한도(30%)를 먼저 검사**하고, 통과한 경우에만 단조 시계 `ms` 기준 1000ms 창 안의 수락 수가 `DetailPerSec` 미만인지 확인한다(동시 초과 시 `queue` 우선).
+  - 창 한도를 넘으면 큐에 넣지 않고 `seq`만 올리며 `reason: "budget"` `gap`에 누적한다.
+- **단일 활성 `Gap` (교차 `seq` 충돌 방지)**:
+  - `Recorder`는 reason(`queue` | `budget` | `oversize`)을 포함한 **단일 활성 `_gap`**만 유지한다.
+  - 이미 열린 `_gap`이 있는데 **다른 reason**의 탈락이 오면, 직전 `_gap`을 즉시 `FlushGapLocked()`로 큐에 밀어 넣은 뒤 새 reason으로 새 `_gap`을 연다(같은 reason이 이어지면 기존 `_gap`에 합친다).
+  - 단, 큐 포화 중 `gap` 줄이 과도하게 쪼개지는 것을 막기 위해 큐가 이미 `detail` 30% 상한 이상이면 모든 `detail` 탈락은 항상 `queue`로 분류한다(위의 검사 순서로 보장).
+  - 플러그인이 규격 초과 외부 사건 등을 `gap`으로 기록할 수 있게 `Recorder::RecordGap(epoch, kind, GapReason)` 공개 API를 추가한다(잠금 안에서 활성 실행·`epoch` 확인 후 `seq` 소비 및 `_gap` 갱신).
+  - 기존 `FlushGapLocked` 원칙을 그대로 유지해, 다음 비-탈락 사건·`save`·`end`·종료 직전에 밀린 `_gap`을 먼저 넣어 `gap`이 `cutoff`를 넘지 않게 한다.
+- **`tools/check_store.py` 갱신 (스키마 1 하위 호환 유지)**:
+  - `ev.c` 허용 집합에 `"detail"` 추가(`("critical", "normal", "low", "detail")`).
+  - `gap.reason` 선택 필드 허용: 생략 시 `"queue"`로 해석, 값이 있으면 `("queue", "budget", "oversize")`만 허용(그 외 값은 손상 `rc=1`).
+  - `--point` 이야기 검사에서 **비정상 유실/끊김(`rc=2`)**은 `reason == "queue"`(생략 포함), `missing run`, `missing tail`에만 적용한다. `reason == "budget"`(설계상 의도된 `detail` 예산 접기)과 `reason == "oversize"`(타 모드의 4KB 초과 페이로드 거절)는 요약 출력(`folded: N`, `rejected: M`)으로 보고하되 끊김(`rc=2`)으로 판정하지 않는다. 단 `seq` 연속성과 `cutoff` 비분할 손상 검사(`rc=1`)는 모든 `gap`에 동일하게 강제한다.
+  - `warn_performance`의 20µs 경고 예외 집합에 `AddTask` 기반 비동기 메트릭(`"quest.instance"`, `"stat.baseline"`)을 추가한다.
+
+### 2.5 `TESFastTravelEndEvent` (`fastTravel`)
+
+- **바이너리 검증 결과 (2026-12-08)**:
+  - CommonLibSSE-NG `ScriptEventSourceHolder.h:120,144`는 `SE_ONLY_POINTER_ACCESSOR(..., 0x1238)`으로 `REL::RelocateMember(this, 0x1238, 0)`(SE/AE 공용 오프셋 `0x1238`)을 반환한다.
+  - DRM 해제된 **AE 1.6.1170** `ScriptEventSourceHolder::ctor`(`0x1A7D30..0x1A918D`) 디스어셈블에서 마지막 `BSTEventSource`가 정확히 `this + 0x1238`에 초기화됨을 확인했다. (AE 1.6.640·GOG 1.6.659는 바이너리가 없어 미확인.)
+- **동작과 오염 방지**:
+  - `MapMenu`가 열릴 때(`opening == true`) 현재 플레이어 위치(`location`, `cell`, `worldspace`)와 `epoch`를 출발 후보로 저장한다.
+  - **오염 방지**: `MapMenu`가 닫힌 뒤 **로딩 화면(`Loading Menu`) 없이** 일반 플레이로 돌아오거나, `TESFastTravelEndEvent` 전에 일반 `location`/`cell` 이동이 발생하면 출발 후보를 즉시 비운다(지도만 보고 닫은 뒤 걸어서 이동해 마차를 탈 때 낡은 출발지가 붙는 오류 차단).
+  - `TESFastTravelEndEvent` 수신 시 `t:"fastTravel"`, `c:"critical"`, `d:{"hours": e.fastTravelEndHours, "from": <유효한 출발 후보 또는 생략>}`을 기록하고 출발 후보를 비운다. `fastTravelEndHours`가 NaN/Inf이면 `null`로 쓴다.
+  - 도착지(`location`/`cell`)와 `fastTravel`의 선후 순서는 0단계 미관측이므로 0.2.0 실기에서 확인한 뒤 EXE 연결 규칙에 반영한다.
+
+### 2.6 저널 문장 보충 (`quest.journal`, `quest.instance`)
+
+- **바이너리 검증 결과 (2026-12-08)**:
+  - `TESQuest::GetJournalTextForInstance(RE::BSString& out, std::uint32_t instanceID)` = `RELOCATION_ID(24549, 25078)`.
+  - DRM 해제된 **SE 1.5.97**(`0x378EA0`), **AE 1.6.1170**(`0x3D1C00`), **AE 1.7.104**(`0x3D8CC0`) 세 판 모두 바이트 수준으로 동일한 `0x60`바이트 함수임을 확인했다. (AE 1.6.640·GOG 1.6.659는 바이너리가 없어 미확인.)
+  - 내부 callee(`SE 23428` / `AE 23896`, 1.6.1170 `0x392AB0`) 디스어셈블 결과:
+    1. `TESQuest::instanceData`에서 `instanceID` 일치 `BGSQuestInstanceText*`를 선형 탐색(**락 없음**). `instanceID == 0`도 그대로 비교한다(1-1 실측 32건 중 17건이 `instance: 0`).
+    2. `journalStage`(`+0x38`, `uint16`)·`journalStageItem`(`+0x3A`, **`movzx`로 unsigned byte 읽기**, `0x392ADF`)로 `executedStages`에서 저널 항목 문장을 `out`에 복사(`0x3D1C70`).
+    3. TLS(`[gs:0x58]+0x768`)와 게임 `ScrapHeap`을 써서 `<Alias=...>`, `<Global=...>` 치환(`0x392C80`)을 수행.
+  - **핵심 제약**:
+    - 락이 없고 TLS·`ScrapHeap`을 쓰므로 **이벤트 스레드에서 직접 부르면 안 되며, 반드시 `SKSE::TaskInterface::AddTask` 안에서만 호출**한다.
+    - 이 함수는 **스테이지 저널 항목 문장**을 반환하며, 개별 목표 문장(`BGSQuestObjective::displayText`)을 치환하지 않는다.
+- **결정**:
+  1. **스테이지 저널(`quest.journal`)**: `quest.stage`를 정상 기록해 `seq`를 받은 뒤(`quest`가 필터를 통과한 모든 `instance`, `0` 포함), `(epoch, seq, questFormID, stage, item, instanceID)`를 소형 대기열(실행당 동시 상한 64, 초과 시 `health.json` 드롭 카운터)에 넣고 `AddTask`를 예약한다.
+     - `AddTask` 안에서 `epoch` 일치 확인 → `TESForm::LookupByID<RE::TESQuest>` → `instanceData`에서 `instanceID` 일치 항목을 찾아 `entry->journalStage == stage && static_cast<std::uint8_t>(entry->journalStageItem) == item`인지 확인한다.
+     - **불일치 시 오귀속 방지**: 이미 다음 스테이지로 덮어써졌거나 아직 갱신 전이면 구 `stage`의 `ref`로 잘못된 문장을 붙이지 않고 **생략**하며, `health.json`의 `journalMismatch` 카운터를 1 올린다.
+     - 일치하면 `GetJournalTextForInstance(out, instanceID)`를 호출해 비어 있지 않을 때 `CopyText`로 안전 복사해 `t:"quest.journal"`, `c:"critical"`, `ref: seq`, `d:{"quest":…,"instance":…,"stage":…,"item":…,"text":"…"}`를 기록한다.
+  2. **목표 별칭·전역 치환 자료(`quest.instance`)**: `quest.objective`의 원문 `displayText`에 `'<'`가 포함된 경우에만 같은 `AddTask` 경로로 해당 `instanceID`의 `BGSQuestInstanceText`를 읽어 아래를 함께 복사해 `t:"quest.instance"`, `c:"critical"`, `ref: seq`로 남긴다.
+     - `aliases`: `stringData` 각 항목에 대해 `aliasId`, **`aliasName`**(`quest->aliases`에서 같은 `aliasID`를 가진 `BGSBaseAlias::aliasName`을 `CopyText`로 복사), `name`(`LookupByID(fullNameFormID)` 표시 이름).
+     - `globals`: `valueData` 각 항목에 대해 `key`(`global` 폼 키), **`editorId`**(`global->GetFormEditorID()` `CopyText`), `value`(유한 float).
+     - 이렇게 하면 2단계 EXE가 ESP를 로드하지 않고도 `<Alias=이름>`·`<Global=EditorID>` 토큰을 치환할 수 있으며 추가 미문서화 엔진 주소도 필요 없다.
+  - 실행이 바뀌면(`epoch` 불일치) 대기 중인 보충 작업은 즉시 버린다.
+
+### 2.7 장면 재료와 플레이어 상태 폴링 (0단계 `probe/src/World.cpp`·`Poller.cpp` 이식)
+
+0단계 0.0.4~0.0.12 실측으로 검증된 폴링 재료를 기록기 `Poll()`(`250ms` 주기, 항목별 분주)에 편입한다.
+
+| `t` | 등급 | 주기/발화 조건 | `d` 필드 | 비고 |
+|---|---|---|---|---|
+| `world.time` | `normal` | 실행 첫 샘플(`baseline:true`) + 게임 시각 정시(whole hour) 변화 또는 큰 점프 | `year`, `month`(0~11), `day`, `hour`, `timescale`, `deltaHours`(변화 시), `baseline` | `monthName`은 모드팩에서 숫자 달("9월")로 나오므로(0단계 I절) 저장하지 않고 `month` 색인만 남긴다 |
+| `weather` | `normal` | 실행 첫 샘플(`baseline:true`) + `Sky::currentWeather` 폼 ID 변경 | `weather`(키), `editorId`, `kinds`(`pleasant,cloudy,rainy,snow,aurora`), `skyMode`(`none`/`interior`/`skyDomeOnly`/`full`), `previous`, `baseline` | 실내에서 바깥 날씨 단정 방지용 `skyMode` 포함 |
+| `equip.snapshot` | `normal` | 플레이어 및 로드된 동료의 실행 첫 기준선 + **`TESEquipEvent` 최소 싱크(1-2a에서 등록)**로 예약한 settle(1.5초, 최대 5초 상한) 뒤 직전 스냅샷과 다를 때 | `actor`, `rightHand`, `leftHand`, `power`, `worn`(`[key, name, shown?, health?, type, slots?, hand?, playable?]`), `baseline` | `GetInventory(..., true)`(`noInit=true`)로 게임 상태 무변경. 1-2a `TESEquipEvent` 싱크는 플레이어·동료의 settle 예약만 수행하고 1-2b에서 소모품·전투 교체를 확장한다 |
+| `player.state` | `low` (단 `killMove`·`godMode`는 `normal`) | 500ms 분주, 직전 값과 다를 때만 | `what`(`sneaking`/`mounted`/`swimming`/`killMove`/`godMode`), `value`(bool), `baseline` | `godMode`는 결정 E(치트 표시), `killMove` 1→0 구간은 처형 판정 근거(설계 4.3 6번). **같은 500ms 폴링에서 플레이어 체력 비율(`GetActorValue / GetActorValueMax`)을 읽어 1-2b의 `crisis` 회복 리셋을 갱신한다** |
+
+### 2.8 외부 사건 ModEvent (`TulliusNovelist_Event`, 설계 8.1)
+
+- `SKSE::GetModCallbackEventSource()` 구독.
+- `kDataLoaded`에서 `*new RE::BSFixedString("TulliusNovelist_Event")`로 의도적 누수 영구 인터닝하고 `_data` raw 주소를 저장한다(2.2절과 동일).
+- `ModCallbackEvent` 수신 시 **`e.eventName`과 `e.strArg` 모두 `memcpy`로 내부 raw 포인터만 꺼내**(역참조·`operator==`·`.c_str()` 호출 금지) `e.eventName`이 저장된 raw 주소와 다르면 즉시 반환한다(타 모드 ModEvent 및 깨진 포인터 비용 0에 수렴).
+- 일치 시 검증:
+  1. `e.numArg == 1.0f`(형식 판 1).
+  2. `e.strArg` raw 포인터를 **`probe::text::CopyCString(ptr, 4096 + 1, out)`**으로 복사한다(`4096`바이트까지 정확히 수용, `4097`바이트 이상이거나 `Read::tooLong`이면 크기 초과로 거부 + `Recorder::RecordGap(epoch, Kind::external, GapReason::oversize)` 1건 기록 + `health.json` `externalRejected.oversize` 증가).
+  3. 유효한 UTF-8 JSON 객체인지 최소 파서로 확인하고, 필수 필드 `v`(==1), `kind`(`intimate`|`defeat`|`custom`), `occurrenceId`(비어 있지 않은 문자열), `rating`(`general`|`adult`), `certainty`(`fact`|`estimate`), `source`(비어 있지 않은 문자열)를 검증한다. `text`가 있으면 UTF-8 코드포인트 200자 이내여야 한다.
+  4. 통과 시 `t:"external"`, `c:"critical"`, `d:<검증 통과 JSON 객체>`를 기록한다.
+  5. 형식 오류·미지원 판·필수 필드 누락은 버리고 `health.json`의 `externalRejected`(`oversize`/`badJson`/`badVersion`/`badSchema`) 카운터를 올린다. 본체는 `rating`의 내용을 해석하지 않는다.
+
+---
+
+## 3. 1-2b (`0.3.0`): 세부 활동 계층과 4시간 실측
+
+### 3.1 피해 훅 (`DamageHook`, 설계 4.3 2번)
+
+- **설치 시점과 대상**:
+  - `Actor`, `Character`, `PlayerCharacter` 세 vtable의 슬롯 `0x104`(SE/AE 비VR)에 **최초 실행 시작(`PostLoad(ok)` / `NewGame` / `World`) 시 1회(`InstallOnce`)** 설치한다.
+  - `kDataLoaded`에 설치하는 Calamity Affixes v2.3.1보다 반드시 뒤에 설치되어 세 슬롯 모두 기존 함수를 저장해 **정확히 1회 이어 부른다**(0단계 실측 15/15회, 이중 처리 0건).
+  - 원자적 설치 순서(`seen` 먼저 `store` → `write_vfunc` → 다르면 `previous`로 갱신)와 `try/catch` 경계(원본 함수는 `try` 밖에서 항상 정확히 1회 호출)는 `probe/src/DamageHook.cpp` 0.0.12를 그대로 계승한다.
+  - INI `[Hooks] DamageHook=1`(기본 1)로 비상 비활성화 스위치를 둔다.
+- **활성 상태 확인, 빠른 필터와 포인터 검사**:
+  - 영구 훅이므로 `Recorder::Observe()`로 **`observed.active`가 아니면 즉시 `a_original`만 호출하고 반환**한다(`_loading` 중·`Revert` 후 오염 차단).
+  - `PreLoad`·`Revert`·실행 전환 시 동료 포인터 스냅샷, `DotState`, `prevHpAfter`, `crisis` 상태를 즉시 초기화한다.
+  - 첫머리에서 주소 비교만으로 `player` 또는 `PublishTeammatePointers()` 스냅샷(잠금 없는 원자적 읽기용 소형 고정 배열)에 `a_this`나 `a_attacker`가 속할 때만 통과한다. 그 외 NPC 대 NPC 피해는 즉시 `a_original` 호출 후 반환한다.
+  - `player` 주소는 검사를 생략하고, 나머지 비-null 포인터는 **`Checked<RE::Actor>`**(`GameData.cpp:57-78` `LiveForm`: 0x20B 헤더 `CopyExact` + `.rdata` vtable + `LookupByID` 주소 일치 + `ActorCharacter` 타입 검증)로 검증해 해제·재사용 포인터의 타입 혼동(ABA)을 차단한다. 0단계 전용이던 `ModuleOf` 호출자 조회는 넣지 않는다.
+- **값 기록, 평가 순서, DoT 묶기, 승격**:
+  - **체력 조회**: `a_original` 호출 전 `hpAfter`(실측상 이미 깎인 체력)와 **`hpMax = target->GetActorValueMax(RE::ActorValue::kHealth)`**(임시 체력 버프 포함, `Actor.cpp:351-355`)를 읽는다. `reported = a_damage`(음수).
+  - **엄격한 평가 순서**:
+    1. **지속 피해(DoT) 묶기 먼저**: `attacker == nullptr && a_damage < 0.0f && a_damage > -0.5f`이면 건마다 `damage`를 넣지 않고 대상별 5초 창(`DotState`: `ticks`, `total`, `minHpAfter`, `hpMax`)에 합산한다. 폴링 작업에서 창이 만료되면 `MagicTarget::VisitEffects`로 체력 관련 활성 효과 후보를 모아 `t:"damage.dot"`, `c:"detail"` 1줄로 기록한다.
+    2. **무효 통지 구분**: DoT가 아니고 `attacker == nullptr`이며 `hpAfter >= hpMax - 0.01f`이고 직전 해당 대상의 `hpAfter`보다 줄지 않은 호출은 `ignored: true`로 표시한다(로딩 직후 -100/-50 무효 통지 구분, 설계 4.3 2번).
+    3. **일반 피해·큰 피해 승격**: `t:"damage"`, `c:"detail"`(`target`, `attacker`, `reported`, `hpAfter`, `hpMax`, `ignored?`). 무효 통지가 아니고 `hpMax > 0 && -a_damage / hpMax >= BigHitPct`(INI 기본 `0.25`)이면 `c:"critical"`, `bigHit: true`로 승격한다.
+    4. **위기(`crisis`)**: 대상이 플레이어이고 무효 통지가 아닐 때, 체력 비율 `hpAfter / hpMax`가 `0.50`, `0.25`, `0.10` 아래로 처음 내려가면 `t:"crisis"`, `c:"critical"`, `d:{"band":50|25|10,"hpAfter":…,"hpMax":…,"attacker":…}`를 기록한다. 각 단계의 회복 리셋(`>= 0.55`, `>= 0.30`, `>= 0.15`)은 **`Poll()` 500ms 분주(2.7절)와 실행 전환에서 수행**한다(피해 훅이 불리지 않는 포션·회복·수면 회복을 놓치지 않기 위해).
+
+### 3.2 전투·행동 싱크
+
+| `t` | 소스 | 등급 | 핵심 필터 및 `d` 필드 |
+|---|---|---|---|
+| `hit` / `parry` | `TESHitEvent` | `detail` (`parry`는 `normal`) | 플레이어·동료 관련만 즉시 필터. `source`가 INI `[Adapters] ParryPlugin`(기본 `ParryAll.esp`) 폭발이면 대상별 50ms 디바운스로 4연속 적중을 `t:"parry"`(`grade`, `shield`, `who`) 1건으로 묶어 기록. INI `[Adapters] HitTagPlugins`(기본 `ProjectBroHesThere`, `ParagonPerks`, `CalamityAffixes`, `DynamicBlockHit`) 출처 적중은 버리지 않고 `modHit: true`와 플러그인 출처를 표시. 일반 적중은 `target`, `cause`, `source`, `projectile`, 플래그(`power`, `sneak`, `bash`, `blocked`). |
+| `crit` | `CriticalHit::Event` | `critical` | `aggressor`, `weapon`, `sneakHit` (`Checked` 포인터 검증 필수). |
+| `disarm` | `DisarmedEvent::Event` | `critical` | `source`, `target` (`Checked` 포인터 검증 필수). |
+| `kill` | `ActorKill::Event` | `critical` | 플레이어·동료 관련만. `killer`, `victim`. (`player.state`의 `killMove` 구간과 합쳐 처형 판정) |
+| `bowShot` | `TESPlayerBowShotEvent` | `detail` | `weapon`, `ammo`, `fullDraw`(직전 `BowDrawn` 태그 또는 `ActionEvent::kBowDraw` 관측 여부). |
+| `action` | `SKSE::ActionEvent` | `detail` | 플레이어·동료만, 공격·시전·활 관련 타입(`kWeaponSwing`, `kSpellCast`, `kSpellFire`, `kVoiceCast`, `kVoiceFire`, `kBowDraw`, `kBowRelease`, `kBeginDraw`)만. |
+| `spell.cast` | `TESSpellCastEvent` | `detail` | 플레이어·동료만. `caster`, `spell`. |
+| `shout` | `ShoutAttack::Event` | `normal` | `shout` (플레이어 외침). |
+| `effect` | `TESMagicEffectApplyEvent` | `detail` | **첫머리에서 강하게 거름**: `target` 또는 `caster`가 플레이어/동료인 경우에만 `TESForm::LookupByID<RE::EffectSetting>(e.magicEffect)` 조회 → INI `[Adapters] EffectIgnorePlugins`(기본 `HeightSizeFix`) 소속이면 즉시 무시 → (a) `EffectSetting::IsDetrimental()`이거나 (b) 회복·축복·변신·은신 등 허용 아키타입/어댑터 목록(예: Archon 축복)일 때만 기록. |
+| `soul.trap` | `SoulsTrapped::Event` | `normal` | `trapper`, `target` (`Checked` 검증 필수). |
+
+### 3.3 애니메이션 그래프 (플레이어 + 전투 중 적 ≤32명)
+
+- `probe/src/Events.cpp:873-956`의 부착·주기 갱신·해제 구조를 이식한다(`g_graphLock`, `g_enemyLock` 보호, 실행 전환 시 전부 초기화).
+- **변신 즉시 재부착**: `TESSwitchRaceCompleteEvent`를 구독해 플레이어 종족 전환(늑대인간·흡혈 군주 변신/해제) 시 교체된 행동 그래프에 플레이어 싱크를 즉시 재부착한다(`probe/src/Events.cpp:653-664` 계승).
+- **적 개체 조인 매핑(`t:"anim.actor"`)**: 정적 NPC의 개체 키(`ref=<플러그인>:<localFormID>;base=...`)에는 런타임 32비트 FormID가 없으므로, 폴링에서 적 그래프를 실행당 최초 부착할 때 `t:"anim.actor"`, `c:"detail"`, `d:{"id":"{:08X}","actor":<Entity JSON>}` 매핑 줄을 1회 기록한다. 애니메이션 스레드 자체는 무잠금으로 `actorFormId`(플레이어는 `"player"`)와 태그만 복사해 안전성을 지킨다.
+- **태그 필터(INI `[Adapters] AnimTags`)**: 완전 일치와 접두사 일치(`prefix*`, 단일 후행 `*`)를 지원한다. 기본 목록은 [activity-catalog.md](activity-catalog.md) 17.1 실측 태그다: `TKDR_DodgeStart`, `TKDR_IframeEnd`, `TKDR_DodgeEnd`, `TkDodgeStop`, `MSL_SmallStaggerInitiateOpen`, `MSL_MediumStaggerInitiateOpen`, `MSL_LargeStaggerInitiateOpen`, `MSL_LargestStaggerInitiateOpen`, `MSL_SmallStaggerTriggerOpen`, `MSL_MediumStaggerTriggerOpen`, `MSL_LargeStaggerTriggerOpen`, `MSL_LargestStaggerTriggerOpen`, `MSL_RecovWinOpen`, `MSL_RecovWinClose`, `staggerStop`, `blockStartOut`, `blockStop`, `SBF_BlockStart`, `SBF_BlockStop`, `Maxsu_BlockHitWinOpen`, `MCO_AttackInitiate`, `SBF_NormalAttackStart`, `SBF_PowerAttackStart`, `SBF_BowAttackStart`, `SBF_BashStart`, `SBF_BashStop`, `weaponSwing`, `preHitFrame`, `HitFrame`, `bowDrawStart`, `BowDrawn`, `BowRelease`, `arrowRelease`, `SkyParkour_Start`, `SkyParkour_Stop`.
+- 플레이어 `BowDrawn` 태그는 `bowShot`의 `fullDraw` 플래그 보조 상태로도 쓴다.
+
+### 3.4 생존·거래·범죄·생활 문맥
+
+- **소모품과 전투 중 장비 교체 (`TESEquipEvent` 1-2a 싱크 확장)**:
+  - 플레이어 및 로드된 동료만 처리.
+  - `baseObject`를 `LookupByID<RE::AlchemyItem>`로 조회해 `equipped == true`이면 `t:"consume"`, `c:"normal"`, `d:{"actor":…,"item":…,"kind":"potion"|"food"|"poison","hpPct":…,"mpPct":…,"spPct":…}` 기록(`AlchemyItem::IsFood()`, `AlchemyItem::IsPoison()`, 체력/매지카/기력 비율은 `GetActorValueMax` 기준).
+  - **독 바르기 주의**: 독 사용 시 확인 창 취소/수락과 `TESEquipEvent` vs `RE::PoisonedWeapon::Event` 발화는 0단계 미확인이다. 1-2b에서 `RE::PoisonedWeapon::Event`도 함께 구독(`t:"poison.apply"`, `c:"normal"`)하고 실기에서 취소/수락 동작을 대조한다.
+  - 책(형식 27)은 장비 교체로 치지 않는다(`book` 사건이 따로 온다).
+  - `actor`가 플레이어이고 `IsInCombat()`이며 무기/방패/화살이면 `t:"equip.combat"`, `c:"detail"` 기록. 평상시 착용 변경은 1-2a의 `equip.snapshot` settle(2.7절)로 모은다.
+- **거래 문맥 (`BarterMenu` + `MenuTopicManager` — `TESTopicInfoEvent` 미구독)**:
+  - `TESTopicInfoEvent`는 0단계에서 p99 78µs(max 447µs)로 비싸고 주변 잡담 필터링이 까다로우며 `targetRef` 필드가 없다.
+  - 대신 `BarterMenu` 열림(`opening == true`) 시 `RE::BarterMenu::GetTargetRefHandle()`을 우선 조회하고 비어 있으면 `RE::MenuTopicManager::GetSingleton()->speaker`(또는 `lastSpeaker`)를 읽어 `t:"barter.merchant"`, `c:"normal"`, `d:{"merchant":<Entity JSON>}`을 1회 기록한다(비용 극소, 주변 NPC 잡담 결정 B 완전 배제).
+  - INI `[Adapters] ItemNoisePlugins`(기본 `hideQuestItems.esp`, `buy and sell torches.esp`) 소속 아이템의 `item` 이동은 `noise: true`로 표시한다.
+- **상호작용·잠금·범죄·생활**:
+  - `TESActivateEvent` (`t:"activate"`, `c:"detail"`, 플레이어가 `actionRef`일 때만): 상자·문·레버·제단·소매치기 대상 문맥(`target`, `sneaking`).
+  - `TESLockChangedEvent` (`t:"lock"`, `c:"normal"`): **같은 실내 셀이거나 같은 월드스페이스**이고 플레이어와 거리 ≤1024일 때만 기록(설계 4.3 9번: 다른 공간 260/350건 거짓 근접 차단).
+  - `LocksPicked::Event` (`t:"lock.picked"`, `c:"normal"`), `ItemsPickpocketed::Event` (`t:"pickpocket"`, `c:"normal"`), `ChestsLooted::Event` (`t:"chest"`, `c:"detail"`).
+  - `TESFurnitureEvent` (`t:"furniture"`, `c:"detail"`, 플레이어만: `furniture`, `entering`). 제작·연금·강화 종류 판정 문맥.
+  - `TESTrackedStatsEvent` (`t:"stat"`, `c:"normal"`, `stat`, `value`): 실측 발화 통계 기록.
+    - **통계 기준선(`stat.baseline`)**: CommonLibSSE-NG v9 헤더에는 `MiscStatManager` 조회 API가 없다(RTTI만 존재). 1-2b 착수 시 DRM 해제 바이너리(1.5.97·1.6.1170·1.7.104)로 `QueryStat` 주소/시그니처를 확인하면 `AddTask`에서 1회 `t:"stat.baseline"`을 남기고, 확인 불가 또는 버전 불일치 시 실시간 `TESTrackedStatsEvent`만 먼저 도입한다.
+- **은신 들킴(탐지 폴링) 보류 조건**:
+  - 설계 4.3 표의 `ProcessLists` 폴링은 "게임의 액터 목록을 잠금 없이 훑지 않는다"([stage1-plan.md](stage1-plan.md) 6장)는 원칙과 충돌할 수 있다.
+  - 1-2b 착수 시 `ProcessLists` 락·스레드 안전성을 1.6.1170 바이너리로 먼저 검증하고, 안전하지 않으면 `TESCombatEvent`의 `searching`→`combat` 전환으로 대체한다(미확인).
+
+### 3.5 모드팩 어댑터와 진단 (`health.json`)
+
+- `kDataLoaded` 시 플러그인 기반 어댑터(`ParryPlugin`, `HitTagPlugins`, `EffectIgnorePlugins`, `ItemNoisePlugins`)의 로드 여부는 **`TESDataHandler::LookupLoadedModByName(name) || TESDataHandler::LookupLoadedLightModByName(name)`**로 판정한다(`LookupModByName`은 `Data/`의 미로드 플러그인까지 반환하므로 쓰지 않는다). 로드되지 않은 플러그인의 필터는 비활성화한다.
+- ESP 없이 DLL·행동 그래프 태그로만 동작하는 어댑터(TK Dodge, Modern Stagger Lock, MCO, SkyParkour 등)는 `loaded: null`로 표시하고 신호 수신 횟수(`hits`)로 동작 여부를 진단한다.
+- `health.json`에 `adapters` 객체(어댑터별 `loaded: true|false|null`, `hits: uint64`)를 추가해 모드가 업데이트되어 신호가 끊겼는지 사용자가 진단할 수 있게 한다(설계 13장).
+
+---
+
+## 4. 기록 압축과 저장소 정리 정책
+
+- **원칙**: 1장의 불변식("DLL은 닫은 실행 파일을 다시 열거나 옮기거나 지우지 않는다")을 지키기 위해 **DLL이 닫은 파일을 재압축·삭제하는 방식은 쓰지 않는다**(2단계 EXE 읽기와의 경합 및 크래시 시 이중 파일 위험).
+- **판정 절차 (실측 우선)**:
+  1. 1-2a·1-2b는 **평문 `.jsonl`**로 구현하고, DoT 5초 묶기·`HeightSizeFix` 차단·애니메이션 태그 필터·`detail` 예산이 모두 켜진 상태에서 대형 모드팩 **1~4시간 실기 플레이**로 시간당 크기를 잰다.
+  2. **시간당 ≤5MB**면(4시간 ≤20MB, 100시간 ≤500MB): 1단계 DLL은 평문 `.jsonl`을 유지한다(외부 압축 라이브러리 의존성 0, 크래시 안전성 최대). 장기 보관 압축·`discarded` 정리는 2단계 EXE가 맡는다.
+  3. **시간당 >5MB**면: 1-2 후속 패치(`schema: 2`)로 `vcpkg.json`에 `zlib`을 추가하고 writer 스레드가 실행 파일에 **독립 gzip 멤버 단위(`.jsonl.gz`)로 flush마다 스트리밍 append**하는 방식을 도입한다(강제 종료 시 마지막 미완성 멤버만 잘리고 앞선 멤버는 표준 `gzip`으로 복원).
+- `stores.json` 등록은 2단계 EXE가 처음 쓰므로 1-2 범위에 넣지 않는다([stage1-plan.md](stage1-plan.md) 7장 유지).
+
+---
+
+## 5. INI 설정 추가 (`SKSE/Plugins/TulliusNovelist.ini`)
+
+기존 `[General]`(`Enabled`, `StorePath`, `QueueKB`)을 유지하고 아래 항목을 추가한다(없으면 기본값 사용). 모든 어댑터 설정은 `[Adapters]` 단일 섹션에 둔다.
+
+```ini
+[General]
+Enabled=1
+StorePath=
+QueueKB=4096
+DetailPerSec=200
+
+[Hooks]
+DamageHook=1
+BigHitPct=0.25
+
+[Adapters]
+; 쉼표 구분. 비우면 내장 기본값(활동 목록 17절) 사용
+ParryPlugin=ParryAll.esp
+HitTagPlugins=
+EffectIgnorePlugins=
+ItemNoisePlugins=
+AnimTags=
+```
+
+---
+
+## 6. 완료 조건
+
+### 6.1 1-2a (`0.2.0`) 완료 조건
+
+| # | 조건 | 검증 방법 |
+|---|---|---|
+| A1 | 코어 신규 규칙과 검사기가 게임 밖에서 검증된다 | `CoreTest` + `verify.py` + `crash_test.py`: ① `detail` 30% 바이트 한도 및 `DetailPerSec` 예산 초과 ② `queue`/`budget`/`oversize` **교차 탈락 시 `seq` 연속성·`cutoff` 비초과** ③ `saveUs`/`writeUs` 출력(두 번째 잠금 포함) 및 `check_store.py` 1ms 경고 ④ `external` 정상 수락, 4096B 통과 / 4097B 거부(`oversize` `gap` + `externalRejected`), 잘못된 JSON·판·필수필드·`text` UTF-8 200코드포인트(한글 멀티바이트) 경계 거부 ⑤ `Store::Publish` 공유 위반 재시도 ⑥ 0.1.x 저장소 하위 호환 및 `check_store.py` 신규 손상 거부(잘못된 `c`·`gap.reason`·음수/비유한 `saveUs`, `--point`의 `budget`/`oversize` vs `queue` 종료 코드 구분) |
+| A2 | 빌드·패키징 무경고 통과 | `build-recorder.bat`(경고 0, 기존 `probe` 시험 포함 전수 통과, `TulliusNovelist-0.2.0.zip` 생성) |
+| A3 | 게임(1.6.1170)에서 1-2a 신규 기능 실측 | ① 저장 1회 이상 → `check_store.py`에서 `saveUs`·`writeUs` 실측(목표 ≤1ms) ② `menu` p99 ≤20µs 및 기록 대상 10종 + `Main`/`Loading`/`RaceSex` 메뉴 전이 대조 ③ 빠른 이동 1회(`fastTravel` + `from`, 지도만 닫은 뒤 일반 이동 시 오염 없음 확인) ④ 퀘스트 스테이지·별칭 포함 목표 진행(`quest.journal` 문장 일치, `quest.instance` `aliasName`/`editorId` 확인) ⑤ `world.time`·`weather`·`player.state`·`equip.snapshot`(기준선 + **장비 교체 후 재발화**) 확인 ⑥ 테스트 `TulliusNovelist_Event` ModEvent 수신 및 `BSFixedString` 포인터 매칭 확인 |
+| A4 | 1-1 미확인 항목 추가 커버 | `newGame` 또는 `coc` 시작 1회, 미발화 이벤트(`discovered`/`level`/`craft` 등) 실기 관측 |
+
+### 6.2 1-2b (`0.3.0`) 완료 조건 (= 1단계 전체 완료 기준)
+
+| # | 조건 | 검증 방법 |
+|---|---|---|
+| B1 | 피해 훅 공존 및 예외 안전 | AE 1.6.1170(TAKEALOOK)에서 Calamity Affixes보다 늦게 설치되어 세 슬롯 모두 이어 부름, Calamity 이중 발동 0, TrueHUD 공존 확인. `CoreTest`(훅 디스패치 템플릿)에서 잘못된 포인터·예외 주입 시 원본 함수가 정확히 1회 호출됨을 단위 시험으로 검증하고, 게임 내 `LiveForm` 자가 시험 통과 확인 |
+| B2 | 세부 활동 실기 대조 | 아래 5개 영역을 화면과 대조: ① 전투·피해(`damage`, `damage.dot` 5초 묶기, `bigHit`, `crisis` 발동 + **회복 후 재발동**, `hit`, `parry` 4→1 디바운스, `crit`, `disarm`, `kill`+`killMove`, `bowShot(fullDraw)`, `action`, `spell.cast`, `shout`, `soul.trap`) ② 효과 필터(`effect` 해로운/허용 기록 + `HeightSizeFix` 무시) ③ 애니메이션(플레이어 + 전투 중 적 ≤32 상한 + `anim.actor` 개체 조인 + 변신 재부착) ④ 생존·생활(`consume` 체력 비율, 독 바르기 `consume`/`poison.apply` 확인, `equip.combat`, `barter.merchant`+`item`+`ItemNoise`, `activate`, `lock` 거리 필터, `lock.picked`, `pickpocket`, `chest`, `furniture`, `stat`) ⑤ `health.json` `adapters` 로드·수신 카운터 확인 |
+| B3 | 성능·용량 측정 및 압축 판정 | 10명 이상 전투 포함 실측에서 ① 개별 싱크·피해 훅 p99 ≤20µs(초과 시 원인 분리 기록) ② **프레임당 싱크 합계 최대치 및 10명 이상 전투 프레임 타임 변화** 확인 ③ `saveUs` ≤1ms ④ 시간당 JSONL 크기 실측 → 4장 기준(5MB/h)으로 압축 여부 확정 |
+| B4 | **4시간 대형 모드팩 안정성 시험** | TAKEALOOK에서 누적 4시간 이상 플레이 동안 기록기 원인 CTD 0건, `check_store.py` exit 0, 모든 세이브 포인트 `--point`에서 손상(`rc=1`) 및 비정상 끊김(`rc=2`: `queue`/누락) 0건(`budget` 접기 횟수는 별도 기록) |
+
+---
+
+## 7. 설계와 다르게 정한 것 및 열린 미확인
+
+| 설계([design-draft.md](design-draft.md)) | 이번 결정 | 이유 |
+|---|---|---|
+| 4.1 큐 포화 시 `normal` 합치기 | 1-1과 동일하게 `normal`은 버리고 `gap`, `detail`만 초당 예산 `gap(reason:"budget")` | 코어 단순성과 `seq` 규칙 일관성 유지 |
+| 6.4 `ReplaceFileW` + 5회 재시도 | `MoveFileExW` + writer 전용 3회 짧은 재시도(2.3절) | `health.json`/`store.json`은 임시 파일 생성 후 교체로 충분하며 대상 미존재 시에도 동일 경로 |
+| 4.3 `GetJournalTextForInstance`로 목표 문장까지 해석 | `quest.stage`는 `GetJournalTextForInstance`, `quest.objective`는 `<` 포함 시 `instanceData` + `aliasName` + `globalEditorId` 첨부(2.6절) | 1.5.97·1.6.1170·1.7.104 디스어셈블 결과 `GetJournalTextForInstance`는 `journalStage`/`journalStageItem` 저널 문장 전용 |
+| 4.3 거래 상인 연결에 대화 이벤트 사용 | `TESTopicInfoEvent` 미구독, `BarterMenu` 열림 시 `GetTargetRefHandle()`/`MenuTopicManager::speaker`로 `barter.merchant` 1회 기록(3.4절) | `TESTopicInfoEvent`는 p99 78µs 고비용·`targetRef` 부재·잡담 혼입 위험 |
+| 1-2에서 기록 압축 필수 도입 | 1-2b 실측(≤5MB/h 기준) 후 결정, 평문 append-only 우선(4장) | 닫은 파일 재작성은 1-1 불변식 위배. 필터·묶기 뒤 실제 크기를 먼저 재는 것이 타당 |
+| 4.3 은신 들킴 `ProcessLists` 폴링 | 1-2b 착수 전 락·안전성 바이너리 확인 뒤 도입 또는 `TESCombatEvent` 대체(3.4절) | 잠금 없는 액터 목록 순회 금지 원칙([stage1-plan.md](stage1-plan.md) 6장) 준수 |
+
+**미확인 목록 (1-2 구현·시험으로 확인)**:
+- `BSFixedString` raw 포인터 비교 기반 `menu`(12종) 및 `TulliusNovelist_Event` 필터의 실제 게임 일치 여부(2.2절, 2.8절).
+- SE 1.5.97, AE 1.6.640, GOG 1.6.659에서의 `TESFastTravelEndEvent`(`+0x1238`), `GetJournalTextForInstance`(ID 24549/25078), `HandleHealthDamage`(vtable `0x104`) 실기 동작.
+- `TESFastTravelEndEvent`와 `location`/`cell`의 실기 발화 순서(2.5절).
+- `TESQuest::instanceData`의 `AddTask` 시점 갱신 타이밍 및 백그라운드 퀘스트 스레드와의 동시성 안전성(2.6절).
+- `DamageHook`에서 안쪽 훅(Calamity·Acheron 등)이 `a_original` 안에서 체력을 수정하는지 여부(3.1절).
+- 독 바르기 취소/수락 시 `TESEquipEvent` vs `RE::PoisonedWeapon::Event` 발화 패턴(3.4절).
+- `MiscStatManager`/`QueryStat` 바이너리 바인딩 가용성(3.4절), TrueHUD 피해 슬롯 공존 여부, `ProcessLists` 탐지 폴링 안전성.
+- 필터링 후 1-2b의 실제 시간당 저장 용량과 10명 이상 전투 프레임 타임·프레임당 싱크 합계.
+
+---
+
+## 8. 독립 감사 처리 (2026-12-08)
+
+판 1에 대해 새 컨텍스트 독립 감사(`adversarial-review`, 저장소 코드·CommonLibSSE-NG 헤더·설계 문서 대조, `trials/` 및 `Documents` 미접근)를 수행했고, 확인된 결함 17건과 시험 맹점 8건을 모두 교차 확인해 판 2에 반영했다.
+
+- **주요 반영**:
+  - `TESTopicInfoEvent::targetRef` 부재 확인 → `BarterMenu::GetTargetRefHandle()` + `MenuTopicManager::speaker` 기반 `barter.merchant`로 교체(3.4절).
+  - `quest.instance`에 `BGSBaseAlias::aliasName`과 `TESGlobal::GetFormEditorID()` 추가, `quest.stage` `instance == 0` 포함 및 불일치 시 오귀속 생략(2.6절).
+  - 단일 활성 `Gap`(reason 전환 시 즉시 flush, 동시 초과 시 `queue` 우선) + `check_store.py`의 `"detail"`/`gap.reason`/`--point` 종료 코드 규칙 정합화(2.4절, 6.2절).
+  - 적 애니메이션 `t:"anim.actor"` 매핑 및 `TESSwitchRaceCompleteEvent` 변신 재부착 추가(3.3절).
+  - `crisis` 회복 리셋을 `Poll()` 500ms 분주에 편입, `hpMax`를 `Actor::GetActorValueMax`로 수정, `DamageHook` 활성 체크·`Checked<RE::Actor>`·DoT→무효 통지 평가 순서 확정(2.7절, 3.1절).
+  - `BSFixedString` `*new` 의도적 누수(종료 CTD 방지)·`memcpy` raw 포인터 비교 통일, `CopyCString(..., 4096 + 1)` off-by-one 수정, `TESEquipEvent` 최소 트리거 1-2a 편입, `LookupLoadedModByName || LookupLoadedLightModByName`, `RE::EffectSetting`, `fastTravel` 출발 후보 무효화, INI `[Adapters]` 단일 섹션 통일, 완료 조건 A1·A3·B1·B2·B3 보강.
