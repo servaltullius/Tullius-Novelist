@@ -20,6 +20,7 @@
 | [docs/stage1-plan.md](docs/stage1-plan.md) | 1단계 1-1 기록기의 구현 계획, 완료 조건, 실측 결과 |
 | [docs/stage1-2-plan.md](docs/stage1-2-plan.md) | 1단계 1-2 기록기(세부 활동·저널·ModEvent·압축 판정) 구현 계획 |
 | [docs/stage1-2a-checklist.md](docs/stage1-2a-checklist.md) | 1-2a 기록기(0.2.0) 실기 점검표와 결과 보기(`tools/report_stage12a.py`) |
+| [docs/autotest-plan.md](docs/autotest-plan.md) | 게임 안 자동 시험(시험 DLL, `tools/autotest.ps1`)의 설계·판정·구현 |
 | [docs/stage0-results.md](docs/stage0-results.md) | 0단계 계측 결과와 집필 시험 결과 |
 | [docs/research-verification-2026-11-06.md](docs/research-verification-2026-11-06.md) | 조사 검증 기록 |
 | [docs/reviews/](docs/reviews/) | 교차 검토(Codex) 원문과 정리 |
@@ -28,7 +29,7 @@
 
 1. `git submodule update --init`으로 CommonLibSSE-NG를 받습니다.
 2. Visual Studio 2022와 vcpkg(`VCPKG_ROOT`)가 필요합니다.
-3. **1단계 기록기**: PowerShell에서 `.\build-recorder.bat`을 실행하면 코어·재생·강제종료·검사기 시험(`recorder/tests/verify.py`)과 계측기 시험을 먼저 돌리고, 모두 통과하면 MO2 설치용 zip을 만듭니다.
+3. **1단계 기록기**: PowerShell에서 `.\build-recorder.bat`을 실행하면 코어·재생·강제종료·검사기 시험(`recorder/tests/verify.py`)과 계측기 시험을 먼저 돌리고, 모두 통과하면 MO2 설치용 zip(기록기 `TulliusNovelist-<판>.zip`, 시험 모드 `TulliusNovelistTest-<판>.zip`)을 만듭니다. 게임 안 자동 시험은 `tools/autotest.ps1`로 돌립니다([docs/autotest-plan.md](docs/autotest-plan.md)).
 4. **0단계 계측기(동결, 0.0.13)**: `build-probe.bat`으로 빌드합니다. 빌드 폴더와 zip 위치는 `CMakePresets.json`의 `TN_BUILD_ROOT`와 `binaryDir`에 적힌 경로이니 자기 환경에 맞게 바꿉니다.
 
 ## English (short)
