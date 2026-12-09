@@ -1,6 +1,6 @@
 # 1단계 1-2 기록기 구현 계획
 
-- 판: 3 (2026-12-08). **1-2a(0.2.0)를 구현했고 게임에서 확인하는 중이다**(9장). 1-2b는 구현 전이다. 판 2에서 새 컨텍스트 독립 감사(8장) 지적 17건과 시험 맹점을 반영했다.
+- 판: 4 (2026-12-09). **1-2a(0.2.0)는 구현·교차 검토·게임 안 자동 시험까지 마쳤고, 완료 판정은 9.8절이다(A1·A2 통과, A3는 자동 시험 범위에서 통과, 수동 확인 몇 가지와 A4가 남음).** 판 4에서 9.5~9.8절(자동 시험, `menu` p99 측정과 수정, `quest.journal` 원인, 완료 판정)을 더했다. 1-2b는 구현 전이다. 판 2에서 새 컨텍스트 독립 감사(8장) 지적 17건과 시험 맹점을 반영했다.
 - 근거: [stage1-plan.md](stage1-plan.md)(판 5, 1-1 실측 완료), [design-draft.md](design-draft.md)(v0.7.1) 4장·8장·9장·12장, [activity-catalog.md](activity-catalog.md)(v0.3.7) 17절, [stage0-results.md](stage0-results.md) B·C·F·N~R절.
 - 대상: `TulliusNovelist.dll` **0.2.0 (1-2a)** 및 **0.3.0 (1-2b)**. 이 문서와 [design-draft.md](design-draft.md)가 다르면 이 문서가 우선한다(7장).
 
@@ -464,3 +464,39 @@ AnimTags=
 - 남은 가설(재지 않음): CPU 시간의 대부분은 파일 열기다. MO2의 가상 파일 시스템(USVFS)이 파일 열기를 가로채 경로를 찾는 비용과 커널 파일 열기가 그 안에 들어간다.
 - 판단: 세션마다 저널 단계 하나당 0.5~1ms 한 번은 한 프레임(16.7ms)보다 훨씬 작다. 이번에는 고치지 않는다. 피하려면 게임 안에서는 퀘스트·단계·항목 ID와 별칭 이름(`quest.instance`)만 남기고, 문장은 EXE 쪽에서 플러그인과 STRINGS 파일로 다시 만드는 방법이 있다. 설계 변경이라 1-2b 이후 후보로 남긴다.
 - 측정 파일: `G:\skyrim-build\TulliusNovelist\menutrace\results4-journal`.
+
+### 9.8 1-2a 완료 판정 (2026-12-09)
+
+6.1절의 조건을 세부 항목별로 판정했다.
+
+- 기준 DLL은 교차 검토를 반영한 정식 `58fd39a4…`다.
+- 게임 근거의 대부분은 `c1762aa1…`로 돌린 자동 시험(9.5절)이다. 정식 DLL로도 같은 `game`·`coc`를 다시 통과했다(9.6절).
+- 기록 근거로 0.2.0 실행 기록 45개(UTC 12-08 09:15~23:54, 불러오기 42·`coc` 3. 자동 시험과 다른 프로젝트 세션의 시험 실행이 섞여 있다)를 종류별로 셌다.
+
+| 조건 | 세부 | 판정 | 근거 |
+|---|---|---|---|
+| A1 | ① `detail` 30%·`DetailPerSec` ② 교차 탈락의 `seq`·`cutoff` ③ `saveUs`·`writeUs`와 1ms 경고 ④ `external` 경계·거부 ⑤ `Store::Publish` 재시도 ⑥ 0.1.x 호환·검사기 거부 | 통과 | `CoreTest`(`A1 detail`·`A1 external`·`PublishRetry`·조건 4 저장 시간), `verify.py`(`A1 output`·`A1 checker`·1000µs 경고·`--point`의 `budget`/`oversize`/`queue` 종료 코드), `crash_test.py`. 12-09 08:26 `build-recorder.bat`에서 모두 통과 |
+| A2 | 무경고 빌드·패키지 | 통과 | 12-09 08:26 `build-recorder.bat` 경고 0, 계측기 시험 248·16개 통과, `TulliusNovelist-0.2.0.zip` |
+| A3 ① | 저장 시간 ≤1ms | 통과 | `saveUs` 1.8µs·`writeUs` 0.2µs(9.5절), 첫 실기 1.9~2.2µs(9.2절) |
+| A3 ② | `menu` p99 ≤20µs | 경계 | 정식 DLL `game` 19µs(표본 151). 수정을 넣은 측정판 3회는 27·17·18µs(9.6절). 남은 큰 값은 로딩 화면이 닫힐 때의 기록 |
+| A3 ② | 기록 대상 메뉴 10종 | 8종 | `Loading`·`Map`·`Barter`·`Container`·`Dialogue`·`Console`·`Lockpicking`·`Sleep/Wait` 관측. `Crafting`·`Gift` 미관측 |
+| A3 ② | `Main`·`Loading`·`RaceSex` 전이 | 일부 | `Main`·`Loading`은 메인 메뉴 불러오기와 `coc` 시작으로 확인. `RaceSex`(새 게임)는 미확인 |
+| A3 ③ | 빠른 이동과 `from`, 지도만 닫은 뒤 오염 없음 | 통과(자동) | G6b `from`이 지도를 열 때의 출발지와 일치, G6a 3.2초 지난 출발지는 붙지 않음. 걸어서 움직인 경우는 `CoreTest` `TravelOriginState`로만 확인. 지도에서 직접 누르는 이동과 다른 월드스페이스 이동은 남음(점검표 B) |
+| A3 ④ | `quest.journal` 문장, `quest.instance` `aliasName` | 통과 | "TN autotest journal for doro.", 별칭 `Hero`=`doro`(9.5절) |
+| A3 ④ | `quest.instance` 전역 변수 `editorId` | 미확인 | 0.2.0 기록에서 `globals`에 `editorId`가 있는 줄 0개. 시험 퀘스트에 전역 변수가 없다 |
+| A3 ⑤ | `world.time`·`weather`·`player.state`·플레이어 `equip.snapshot` 재스냅숏 | 통과 | `deltaHours` 2.07, 날씨 순서, 무적·웅크림, 장비 교체 뒤 재스냅숏(9.5절) |
+| A3 ⑤ | 동료 장비 재스냅숏(교체, 언로드 뒤 복귀) | 미확인 | 자동 시험 범위 밖(점검표 C) |
+| A3 ⑥ | 시험 ModEvent 수신과 문자열 포인터 비교 | 통과 | 정상 2건, 거부 7건(`badVersion`·`badJson`·`badSchema` 2건씩, `oversize` 1건). 대소문자만 다른 이름도 같은 포인터로 받음(9.5절) |
+| A4 | `newGame` 또는 `coc` 시작 | 통과 | `coc` 3번(`by: coc`, 기준선 셀 `32AE7`). `newGame`은 0번 |
+| A4 | 1-1 미발화 사건 관측 | 미확인 | 0.2.0 기록에서 `discovered`·`level`·`craft`·`cleared`·`skill`·`soul`·`bleedout`·`rest` 모두 0건. 기록기 전 판의 실행 기록 358개(0.1.0 215, 0.1.1 98, 0.2.0 45)에서도 `discovered`·`level`·`craft`·`skill`·`cleared`는 한 번도 없었다(`rest`는 0.1.x에서 10건). `newGame` 시작도 0번 |
+
+**판정: 1-2a는 아직 완료가 아니다.** A1·A2는 통과했고, A3는 자동 시험 범위에서 통과했다. 남은 것은 아래 항목이고, 사람이 하는 짧은 플레이 한 번으로 대부분 덮을 수 있다.
+
+1. 새 게임 시작: `RaceSex` 전이, `newGame`, 기준선 확정(점검표 G)
+2. 대장간 제작: `Crafting` 메뉴, `craft`(점검표 A)
+3. 선물 창(`GiftMenu`)이 열리는 상황(있으면), 동료 장비 교체와 언로드 뒤 재스냅숏(점검표 A·C)
+4. 지도에서 직접 누르는 빠른 이동과 다른 월드스페이스 이동의 `from`(점검표 B)
+5. 새 장소 발견·레벨 상승·스킬 상승·잠자기: `discovered`·`level`·`skill`·`rest`(점검표 A의 4·9·10)
+6. 목표 문장에 개수가 나오는(전역 변수가 들어간) 퀘스트: `quest.instance`의 `editorId`(점검표 D-3)
+
+`menu` p99는 정식 DLL 기준 19µs로 목표 안이지만 여유가 1µs뿐이다. 남은 플레이 기록에서 20µs를 넘으면 로딩 닫힘 기록을 따로 줄일지 정한다.
