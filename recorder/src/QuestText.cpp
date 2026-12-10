@@ -3,7 +3,7 @@
 #include "Text.h"
 
 #include <cmath>
-#if TN_MENU_TRACE
+#if TN_QUEST_TRACE
 #include <fstream>
 #include <Windows.h>
 #endif
@@ -12,7 +12,7 @@ namespace recorder::plugin
 {
 	namespace
 	{
-#if TN_MENU_TRACE
+#if TN_QUEST_TRACE
 		struct JournalCall
 		{
 			std::int64_t ns{};
@@ -145,7 +145,7 @@ namespace recorder::plugin
 			body.Form("quest", quest).Number("instance", a_instance);
 			if (a_stage) {
 				RE::BSString text;
-#if TN_MENU_TRACE
+#if TN_QUEST_TRACE
 				const auto first = TimedJournalText(*quest, text, a_instance);
 				RE::BSString again;
 				const auto second = TimedJournalText(*quest, again, a_instance);

@@ -1,48 +1,12 @@
 #pragma once
 
 #if TN_MENU_TRACE
-#include "Recorder.h"
+#include "Trace.h"
 
 namespace recorder::plugin
 {
-	using MenuTraceLog = void (*)(const std::filesystem::path&, std::string_view);
-	void StartMenuTrace(const std::filesystem::path& a_log, MenuTraceLog a_writeLog) noexcept;
-
-	struct MenuTraceSample
-	{
-		MenuTraceSignals signals;
-		Clock::time_point started;
-		std::optional<Clock::duration> wall;
-		std::int64_t outerNs{};
-		std::uint64_t cycles{};
-		std::array<std::int64_t, static_cast<std::size_t>(MenuPhase::count)> phases{};
-		std::string_view name;
-		const char* address{};
-		std::uint32_t tid{};
-		std::uint32_t cpu0{};
-		std::uint32_t cpu1{};
-		bool opening{};
-		bool active{};
-		bool emitted{};
-		bool cyclesValid{};
-		std::atomic_bool ready{};
-	};
-
-	class MenuTraceCall
-	{
-	public:
-		MenuTraceCall() noexcept;
-		~MenuTraceCall();
-
-		MenuTraceSample* Sample() const noexcept { return _sample; }
-		std::optional<Clock::duration>* Wall() const noexcept { return _sample ? &_sample->wall : nullptr; }
-
-	private:
-		MenuTraceSample* _sample{};
-		MenuTraceSignals* _previous{};
-		std::uint64_t _cyclesStart{};
-		bool _cyclesValid{};
-	};
+	using TraceLog = void (*)(const std::filesystem::path&, std::string_view);
+	void StartTrace(const std::filesystem::path& a_log, TraceLog a_writeLog, bool a_recorderEnabled) noexcept;
 
 	class MenuPhaseTimer
 	{
