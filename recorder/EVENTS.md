@@ -95,6 +95,11 @@ row, while the callback is still running. It includes the wait to reacquire
 the recorder mutex after the write. These fields are optional when reading
 older stores.
 
+The process-wide `statBaseline` field in `health.json` starts at `pending`.
+When the statistics baseline is implemented, `recorded` indicates that it was
+recorded, `unsupportedRuntime` that the lookup was skipped for the current
+runtime, and `failed` that the attempt failed.
+
 An outer `ref` points to an earlier event's `seq` in the same run. The
 `quest.journal` and `quest.instance` rows require this reference.
 
@@ -107,3 +112,53 @@ counts budget drops as `folded` and oversize drops as `rejected`. Without a
 point, gaps are compatible with exit 0. A point in a store with no
 `store.json` is reported as a missing run. The checker warns when the largest
 recorded `saveUs` exceeds 1,000 microseconds.
+
+## Hooks and adapters
+
+Missing or blank values use the built-in defaults. Lists are comma-separated.
+The parser trims surrounding whitespace and skips empty list entries. For
+invalid values or entries, the log identifies the key and the reason. Logged
+values use at most 64 input bytes, with the original byte count after a
+truncated value. The startup log reports `StorePath=default` or
+`StorePath=custom` and omits paths.
+
+| Section | Key | Default | Invalid value handling |
+| --- | --- | --- | --- |
+| `Hooks` | `DamageHook` | `1` | Values other than `0` or `1` use the default. |
+| `Hooks` | `BigHitPct` | `0.25` | Values outside `(0, 1]` and unparseable numbers use the default. |
+| `Adapters` | `ParryPlugin` | `ParryAll.esp` | A comma or `*` in the filename restores the default. |
+| `Adapters` | `HitTagPlugins` | `ProjectBroHesThere.esp`, `ParagonPerks.esp`, `CalamityAffixes.esp`, `DynamicBlockHit.esp` | An entry containing `*` is skipped. |
+| `Adapters` | `EffectIgnorePlugins` | `HeightSizeFix.esp` | An entry containing `*` is skipped. |
+| `Adapters` | `ItemNoisePlugins` | `hideQuestItems.esp`, `buy and sell torches.esp` | An entry containing `*` is skipped. |
+| `Adapters` | `AnimTags` | The 35 tags in section 3.3 of the [stage 1-2 plan](../docs/stage1-2-plan.md). | A wildcard must appear once, after a nonempty prefix. An invalid entry is skipped. |
+
+`AnimTags` supports exact tags and `prefix*`. Both comparisons ignore ASCII
+case. Plugin entries use full filenames including extensions. All adapter
+names must be valid UTF-8. An invalid `ParryPlugin` uses the default, and
+invalid list entries are skipped. Within each list, the first spelling wins
+when names differ only in ASCII case. An earlier `prefix*` also takes
+precedence over later tags and patterns it covers. The startup log records
+the applied settings and the load state of each adapter row.
+
+`health.json` includes `adapters` once the table is published at `kDataLoaded`.
+It groups each row by INI key and the name's original spelling. Plugin rows
+report `loaded` from Skyrim's loaded full and light plugin lists. Tag rows
+report `null`. `hits` is a process-wide unsigned 64-bit counter per row.
+A plugin configured for two roles has an independent row and counter for
+each role.
+
+```json
+{
+  "adapters": {
+    "ParryPlugin": {
+      "ParryAll.esp": {"kind": "plugin", "loaded": true, "hits": 0}
+    },
+    "EffectIgnorePlugins": {
+      "HeightSizeFix.esp": {"kind": "plugin", "loaded": false, "hits": 0}
+    },
+    "AnimTags": {
+      "BowDrawn": {"kind": "tag", "loaded": null, "hits": 0}
+    }
+  }
+}
+```

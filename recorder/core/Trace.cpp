@@ -44,14 +44,7 @@ namespace recorder
 
 	std::string_view TraceMetricName(Metric a_metric) noexcept
 	{
-		constexpr std::array names{
-			"questStartStop", "questStatus", "questStage", "objective", "location", "discovered", "cleared", "cell",
-			"death", "bleedout", "level", "soul", "book", "skill", "spell.learned", "combat", "item",
-			"craft", "sleep", "wait", "menu", "poll", "save", "writeRecord", "fastTravel",
-			"quest.journal", "quest.instance", "equip", "external"
-		};
-		static_assert(names.size() == static_cast<std::size_t>(Metric::count));
-		return names[static_cast<std::size_t>(a_metric)];
+		return MetricName(a_metric);
 	}
 
 	TraceCall::TraceCall(Metric a_metric) noexcept : TraceCall(TraceMetricName(a_metric)) {}

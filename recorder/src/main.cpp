@@ -4,10 +4,9 @@
 #include "MenuTrace.h"
 #endif
 
-#include <charconv>
 #include <cstring>
 #include <fstream>
-#include <limits>
+#include <iterator>
 #include <mutex>
 #include <thread>
 #include <Windows.h>
@@ -28,15 +27,8 @@ namespace recorder::plugin
 		std::atomic_uint32_t g_writeFailures{};
 		std::atomic<double> g_lastWriteFailureUs{};
 		const std::string* g_notice{};
-
-		struct Settings
-		{
-			bool enabled = true;
-			bool invalidStorePath{};
-			std::filesystem::path store;
-			std::size_t queueBytes = 4096 * 1024;
-			std::size_t detailPerSec = 200;
-		};
+		AdapterNames g_adapterNames;
+		std::filesystem::path g_startupLog;
 
 		std::string_view Trim(std::string_view a_text)
 		{
@@ -49,55 +41,8 @@ namespace recorder::plugin
 		Settings ReadSettings(const std::filesystem::path& a_plugins)
 		{
 			std::ifstream input(a_plugins / "TulliusNovelist.ini", std::ios::binary);
-			Settings options;
-			bool general = false;
-			for (std::string line; std::getline(input, line);) {
-				auto text = std::string_view(line);
-				if (text.starts_with("\xef\xbb\xbf")) {
-					text.remove_prefix(3);
-				}
-				text = Trim(text);
-				if (text.empty() || text.starts_with(';') || text.starts_with('#')) {
-					continue;
-				}
-				if (text.starts_with('[')) {
-					general = text == "[General]";
-					continue;
-				}
-				const auto equals = text.find('=');
-				if (!general || equals == std::string_view::npos) {
-					continue;
-				}
-				const auto key = Trim(text.substr(0, equals));
-				auto value = Trim(text.substr(equals + 1));
-				if (key == "Enabled") {
-					options.enabled = value != "0";
-				} else if (key == "StorePath") {
-					if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
-						value = value.substr(1, value.size() - 2);
-					}
-					if (probe::text::IsUtf8(value)) {
-						options.store = std::filesystem::path(std::u8string(value.begin(), value.end()));
-					} else {
-						options.invalidStorePath = true;
-					}
-				} else if (key == "QueueKB") {
-					std::int64_t kb = 0;
-					const auto parsed = std::from_chars(value.data(), value.data() + value.size(), kb);
-					if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()) {
-						const auto clamped = std::clamp<std::int64_t>(kb, 256,
-							static_cast<std::int64_t>(std::numeric_limits<std::size_t>::max() / 1024));
-						options.queueBytes = static_cast<std::size_t>(clamped) * 1024;
-					}
-				} else if (key == "DetailPerSec") {
-					std::size_t limit = 0;
-					const auto parsed = std::from_chars(value.data(), value.data() + value.size(), limit);
-					if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size()) {
-						options.detailPerSec = limit ? std::max<std::size_t>(20, limit) : 0;
-					}
-				}
-			}
-			return options;
+			const std::string ini{ std::istreambuf_iterator<char>(input), {} };
+			return ParseSettings(ini);
 		}
 
 		std::string ReadNotice(const std::filesystem::path& a_path)
@@ -125,6 +70,59 @@ namespace recorder::plugin
 			const auto mode = !error && size > limit ? std::ios::trunc : std::ios::app;
 			std::ofstream file(a_file, mode);
 			file << Timestamp(std::chrono::system_clock::now()) << ' ' << a_message << '\n';
+		}
+
+#if TN_MENU_TRACE
+		void LogTrace(const std::filesystem::path& a_log, std::string_view a_message)
+		{
+			// StartTrace includes the trace file's full path in its success message.
+			Log(a_log, a_message.starts_with("trace on ") ? "trace on" : a_message);
+		}
+#endif
+
+		void LogSettings(const std::filesystem::path& a_log, const Settings& a_settings)
+		{
+			for (const auto& warning : a_settings.warnings) {
+				Log(a_log, warning);
+			}
+			if (a_settings.invalidStorePath) {
+				Log(a_log, "Ignoring StorePath that is not valid UTF-8");
+			}
+			Log(a_log, std::format("[General] Enabled={} StorePath={} QueueKB={} DetailPerSec={}",
+				a_settings.enabled ? 1 : 0, a_settings.store.empty() ? "default" : "custom",
+				a_settings.queueBytes / 1024, a_settings.detailPerSec));
+			Log(a_log, std::format("[Hooks] DamageHook={} BigHitPct={}",
+				a_settings.hooks.damageHook ? 1 : 0, a_settings.hooks.bigHitPct));
+			for (std::size_t i = 0; i < a_settings.adapters.size(); ++i) {
+				std::string values;
+				for (const auto& name : a_settings.adapters[i]) {
+					if (!values.empty()) {
+						values += ", ";
+					}
+					values += QuoteSettingForLog(name);
+				}
+				Log(a_log, std::format("[Adapters] {}=[{}]", Name(static_cast<AdapterRole>(i)), values));
+			}
+		}
+
+		void InitializeAdapters(Recorder& a_recorder)
+		{
+			if (a_recorder.Adapters()) {
+				return;
+			}
+			auto* data = RE::TESDataHandler::GetSingleton();
+			auto table = std::make_unique<const AdapterTable>(g_adapterNames,
+				[data](std::string_view a_name) { return data ? data->LookupLoadedModByName(a_name) : nullptr; },
+				[data](std::string_view a_name) { return data ? data->LookupLoadedLightModByName(a_name) : nullptr; });
+			for (std::size_t i = 0; i < g_adapterNames.size(); ++i) {
+				const auto role = static_cast<AdapterRole>(i);
+				for (const auto& row : table->Rows(role)) {
+					const auto loaded = row.Loaded();
+					Log(g_startupLog, std::format("Adapter {} {} kind={} loaded={}", Name(role), QuoteSettingForLog(row.Name()),
+						row.Kind(), loaded.has_value() ? (*loaded ? "true" : "false") : "null"));
+				}
+			}
+			a_recorder.PublishAdapters(std::move(table));
 		}
 
 		void Notify()
@@ -286,16 +284,18 @@ namespace recorder::plugin
 			}
 			try {
 				using Message = SKSE::MessagingInterface;
-				if (a_message->type == Message::kDataLoaded) {
-					RegisterEvents();
-					g_dataLoaded.store(true);
-					return;
-				}
 				auto* recorder = ActiveRecorder();
 				if (!recorder) {
 					return;
 				}
 				switch (a_message->type) {
+				case Message::kDataLoaded:
+					if (!g_dataLoaded.load()) {
+						InitializeAdapters(*recorder);
+						RegisterEvents();
+						g_dataLoaded.store(true);
+					}
+					break;
 				case Message::kPreLoadGame:
 					recorder->PreLoad();
 					break;
@@ -346,23 +346,22 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		const std::filesystem::path plugins(kPlugins);
 		auto settings = ReadSettings(plugins);
 		std::filesystem::path log;
-		if (const auto folder = SKSE::log::log_directory()) {
-			log = *folder / kLogName;
-			if (settings.store.empty()) {
-				settings.store = folder->parent_path() / "TulliusNovelist";
-			}
+		const auto logFolder = SKSE::log::log_directory();
+		if (logFolder) {
+			log = *logFolder / kLogName;
 		}
 		const auto runtime = a_skse->RuntimeVersion();
 		auto version = std::format("{}.{}.{}.{}", runtime.major(), runtime.minor(), runtime.patch(), runtime.build());
 		Log(log, std::format("TulliusNovelist {} runtime {} enabled={}", TN_RECORDER_VERSION, version, settings.enabled));
-		if (settings.invalidStorePath) {
-			Log(log, "Ignoring StorePath that is not valid UTF-8");
-		}
+		LogSettings(log, settings);
 		if (!settings.enabled) {
 #if TN_MENU_TRACE
-			StartTrace(log, Log, false);
+			StartTrace(log, LogTrace, false);
 #endif
 			return true;
+		}
+		if (settings.store.empty() && logFolder) {
+			settings.store = logFolder->parent_path() / "TulliusNovelist";
 		}
 
 		const auto lang = plugins / "TulliusNovelist/lang";
@@ -375,10 +374,12 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		auto notice = std::make_unique<const std::string>((koreanUI && !korean.empty()) || english.empty() ?
 			std::move(korean) : std::move(english));
 		auto recorder = std::make_unique<Recorder>(Options{ std::move(settings.store), settings.queueBytes,
-			TN_RECORDER_VERSION, std::move(version), started, settings.detailPerSec });
+			TN_RECORDER_VERSION, std::move(version), started, settings.detailPerSec, settings.hooks });
 #if TN_MENU_TRACE
 		const auto traceLog = log;
 #endif
+		g_adapterNames = std::move(settings.adapters);
+		g_startupLog = log;
 		auto worker = std::jthread(Worker, recorder.get(), std::move(log));
 		g_notice = notice.get();
 		g_recorder.store(recorder.get());
@@ -396,7 +397,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		recorder.release();
 		worker.detach();
 #if TN_MENU_TRACE
-		StartTrace(traceLog, Log, true);
+		StartTrace(traceLog, LogTrace, true);
 #endif
 		return true;
 	} catch (...) {

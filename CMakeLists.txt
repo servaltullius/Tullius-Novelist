@@ -79,16 +79,19 @@ add_custom_target(package_probe
     DEPENDS TulliusNovelistProbe probe_text_test probe_records_test
 )
 
+set(TN_RECORDER_VERSION "0.3.0")
 add_library(recorder_core STATIC
+    recorder/core/Adapters.cpp
     recorder/core/External.cpp
     recorder/core/Format.cpp
     recorder/core/Recorder.cpp
+    recorder/core/Settings.cpp
     recorder/core/Store.cpp
     probe/src/Text.cpp
 )
 target_include_directories(recorder_core PUBLIC recorder/core PRIVATE probe/src)
 target_link_libraries(recorder_core PRIVATE bcrypt)
-target_compile_definitions(recorder_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_definitions(recorder_core PUBLIC TN_RECORDER_VERSION="${TN_RECORDER_VERSION}" PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(recorder_core PRIVATE /utf-8 /W4 /permissive-)
 
 add_executable(recorder_replay EXCLUDE_FROM_ALL recorder/tests/Replay.cpp)
@@ -102,7 +105,6 @@ target_compile_options(recorder_core_test PRIVATE /utf-8 /W4 /permissive-)
 
 option(TN_MENU_TRACE "Collect recorder call timings and frame markers" OFF)
 option(TN_QUEST_TRACE "Collect extra quest journal lookup diagnostics" OFF)
-set(TN_RECORDER_VERSION "0.2.0")
 add_commonlibsse_plugin(TulliusNovelist
     NAME "TulliusNovelist"
     AUTHOR "serval"
@@ -118,7 +120,7 @@ add_commonlibsse_plugin(TulliusNovelist
 target_precompile_headers(TulliusNovelist PRIVATE recorder/src/Plugin.h)
 target_link_libraries(TulliusNovelist PRIVATE recorder_core)
 target_include_directories(TulliusNovelist PRIVATE recorder/src probe/src)
-target_compile_definitions(TulliusNovelist PRIVATE NOMINMAX TN_RECORDER_VERSION="${TN_RECORDER_VERSION}")
+target_compile_definitions(TulliusNovelist PRIVATE NOMINMAX)
 target_compile_options(TulliusNovelist PRIVATE /utf-8 /W4 /permissive-)
 if(TN_MENU_TRACE)
     target_compile_definitions(recorder_core PUBLIC TN_MENU_TRACE=1)
