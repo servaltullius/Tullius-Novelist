@@ -1,6 +1,6 @@
 # 1단계 1-2 기록기 구현 계획
 
-- 판: 4 (2026-12-09, 9.9·9.10절은 12-10). **1-2a(0.2.0)는 구현·교차 검토·게임 안 자동 시험까지 마쳤다. 완료 판정은 9.8절, 남은 수동 항목의 devbench 확인은 9.9절이다. 다양한 조작 세션의 `menu` p99 초과는 한 번씩 나오는 세 호출(처음 기록, 새 게임 기준선, 운영체제 선점) 때문으로 측정됐다(9.10절). 남은 것은 그 기준을 어떻게 볼지 정하는 일과 지도를 직접 누르는 빠른 이동이다.** 판 4에서 9.5~9.8절(자동 시험, `menu` p99 측정과 수정, `quest.journal` 원인, 완료 판정)을 더했다. 1-2b는 구현 전이다. 판 2에서 새 컨텍스트 독립 감사(8장) 지적 17건과 시험 맹점을 반영했다.
+- 판: 4 (2026-12-09, 9.9·9.10절은 12-10). **1-2a(0.2.0)는 구현·교차 검토·게임 안 자동 시험까지 마쳤다. 완료 판정은 9.8절, 남은 수동 항목의 devbench 확인은 9.9절이다. 다양한 조작 세션의 `menu` p99 초과는 한 번씩 나오는 호출 때문으로 측정됐고, 기준을 평소 호출 p99로 고쳐 A3 ②는 통과했다(9.10절). 남은 것은 지도를 직접 누르는 빠른 이동이다. 레벨 상승은 이 모드팩에서 관측할 수단이 없었다.** 판 4에서 9.5~9.8절(자동 시험, `menu` p99 측정과 수정, `quest.journal` 원인, 완료 판정)을 더했다. 1-2b는 구현 전이다. 판 2에서 새 컨텍스트 독립 감사(8장) 지적 17건과 시험 맹점을 반영했다.
 - 근거: [stage1-plan.md](stage1-plan.md)(판 5, 1-1 실측 완료), [design-draft.md](design-draft.md)(v0.7.1) 4장·8장·9장·12장, [activity-catalog.md](activity-catalog.md)(v0.3.7) 17절, [stage0-results.md](stage0-results.md) B·C·F·N~R절.
 - 대상: `TulliusNovelist.dll` **0.2.0 (1-2a)** 및 **0.3.0 (1-2b)**. 이 문서와 [design-draft.md](design-draft.md)가 다르면 이 문서가 우선한다(7장).
 
@@ -20,7 +20,7 @@
 
 | 단계 | 판 | 범위 | 핵심 검증 |
 |---|---|---|---|
-| **1-2a (기반·누락·장면·저널·ModEvent)** | `0.2.0` | 1-1 결함 보완(저장 콜백 계측 보존, `menu` p99 최적화, `Store::Publish` 재시도), `detail` 등급과 초당 예산, `fastTravel`, 저널 보충(`quest.journal`·`quest.instance`), 장면 재료(`world.time`·`weather`·`equip.snapshot` + `TESEquipEvent` 최소 트리거·상태 폴링), 외부 사건 `TulliusNovelist_Event`, `check_store.py` 확장 | 훅 없는 순수 확장. 저장 콜백 시간 실측(≤1ms), `menu` p99 ≤20µs, 저널·별칭·빠른 이동·장비 재스냅샷·외부 사건 실기 대조 |
+| **1-2a (기반·누락·장면·저널·ModEvent)** | `0.2.0` | 1-1 결함 보완(저장 콜백 계측 보존, `menu` p99 최적화, `Store::Publish` 재시도), `detail` 등급과 초당 예산, `fastTravel`, 저널 보충(`quest.journal`·`quest.instance`), 장면 재료(`world.time`·`weather`·`equip.snapshot` + `TESEquipEvent` 최소 트리거·상태 폴링), 외부 사건 `TulliusNovelist_Event`, `check_store.py` 확장 | 훅 없는 순수 확장. 저장 콜백 시간 실측(≤1ms), `menu` 평소 호출 p99 ≤20µs(9.10절 정의), 저널·별칭·빠른 이동·장비 재스냅샷·외부 사건 실기 대조 |
 | **1-2b (세부 활동·피해 훅·압축 판정)** | `0.3.0` | `HandleHealthDamage` 세 vtable 훅 + DoT 5초 묶기 + 위기/큰 피해 승격, 전투·행동 싱크(`TESHitEvent`·패링·치명타·활·주문·외침·효과), 플레이어+적(≤32) 애니메이션 그래프 + 변신 재부착 + 적 개체 매핑, 소모품·거래(`BarterMenu`/`MenuTopicManager`)·범죄·생활 문맥, 어댑터 진단, **4시간 실측 후 압축 여부 판정** | Calamity·TrueHUD 공존, 10명 이상 전투 p99·프레임당 싱크 합계·시간당 용량 실측, **대형 모드팩 4시간 CTD 0** |
 
 ---
@@ -251,7 +251,7 @@ AnimTags=
 |---|---|---|
 | A1 | 코어 신규 규칙과 검사기가 게임 밖에서 검증된다 | `CoreTest` + `verify.py` + `crash_test.py`: ① `detail` 30% 바이트 한도 및 `DetailPerSec` 예산 초과 ② `queue`/`budget`/`oversize` **교차 탈락 시 `seq` 연속성·`cutoff` 비초과** ③ `saveUs`/`writeUs` 출력(두 번째 잠금 포함) 및 `check_store.py` 1ms 경고 ④ `external` 정상 수락, 4096B 통과 / 4097B 거부(`oversize` `gap` + `externalRejected`), 잘못된 JSON·판·필수필드·`text` UTF-8 200코드포인트(한글 멀티바이트) 경계 거부 ⑤ `Store::Publish` 공유 위반 재시도 ⑥ 0.1.x 저장소 하위 호환 및 `check_store.py` 신규 손상 거부(잘못된 `c`·`gap.reason`·음수/비유한 `saveUs`, `--point`의 `budget`/`oversize` vs `queue` 종료 코드 구분) |
 | A2 | 빌드·패키징 무경고 통과 | `build-recorder.bat`(경고 0, 기존 `probe` 시험 포함 전수 통과, `TulliusNovelist-0.2.0.zip` 생성) |
-| A3 | 게임(1.6.1170)에서 1-2a 신규 기능 실측 | ① 저장 1회 이상 → `check_store.py`에서 `saveUs`·`writeUs` 실측(목표 ≤1ms) ② `menu` p99 ≤20µs 및 기록 대상 10종 + `Main`/`Loading`/`RaceSex` 메뉴 전이 대조 ③ 빠른 이동 1회(`fastTravel` + `from`, 지도만 닫은 뒤 일반 이동 시 오염 없음 확인) ④ 퀘스트 스테이지·별칭 포함 목표 진행(`quest.journal` 문장 일치, `quest.instance` `aliasName`/`editorId` 확인) ⑤ `world.time`·`weather`·`player.state`·`equip.snapshot`(기준선 + **장비 교체 후 재발화**) 확인 ⑥ 테스트 `TulliusNovelist_Event` ModEvent 수신 및 `BSFixedString` 포인터 매칭 확인 |
+| A3 | 게임(1.6.1170)에서 1-2a 신규 기능 실측 | ① 저장 1회 이상 → `check_store.py`에서 `saveUs`·`writeUs` 실측(목표 ≤1ms) ② `menu` 평소 호출 p99 ≤20µs(측정판으로 판정한다. 프로세스에서 처음 기록한 메뉴 사건과 새 게임 기준선을 쓰는 `RaceSex` 닫힘은 빼고 값을 따로 적는다. 9.10절) 및 기록 대상 10종 + `Main`/`Loading`/`RaceSex` 메뉴 전이 대조 ③ 빠른 이동 1회(`fastTravel` + `from`, 지도만 닫은 뒤 일반 이동 시 오염 없음 확인) ④ 퀘스트 스테이지·별칭 포함 목표 진행(`quest.journal` 문장 일치, `quest.instance` `aliasName`/`editorId` 확인) ⑤ `world.time`·`weather`·`player.state`·`equip.snapshot`(기준선 + **장비 교체 후 재발화**) 확인 ⑥ 테스트 `TulliusNovelist_Event` ModEvent 수신 및 `BSFixedString` 포인터 매칭 확인 |
 | A4 | 1-1 미확인 항목 추가 커버 | `newGame` 또는 `coc` 시작 1회, 미발화 이벤트(`discovered`/`level`/`craft` 등) 실기 관측 |
 
 ### 6.2 1-2b (`0.3.0`) 완료 조건 (= 1단계 전체 완료 기준)
@@ -567,6 +567,31 @@ AnimTags=
 1. 새 게임 기준선을 메뉴 싱크에서 빼서 다음 상태 확인(`Poll`, 기준선이 아직 없으면 쓴다)으로 미룬다. 이 세션 값에서 기준선 시간만 빼면 p99는 21.7µs로, 여전히 20µs를 조금 넘는다(계산). 기준선이 조금 늦게 남는다. `CharacterMenuClosed` 뒤 상태 확인이 확정 기준선을 다시 쓰는지 확인해야 한다.
 2. A3 ② 기준을 "평소 호출의 p99"로 고쳐 적는다. 처음 기록과 새 게임 기준선은 따로 적고, 선점은 측정판으로만 가릴 수 있다는 한계를 적는다.
 3. 1-2b 성능 실측(B3)에서 표본을 1000개 이상 모아 다시 판정한다.
+
+**결정(2026-12-10, 사용자)**: 2번으로 정했다. A3 ②의 `menu` 조건은 "평소 호출 p99 ≤20µs"다.
+
+- 평소 호출: 측정판이 시간을 잰(`timed`) 메뉴 싱크 호출에서 아래 둘을 뺀 것이다. 뺀 호출은 값을 따로 적는다.
+  - 프로세스에서 처음 기록한 메뉴 사건(첫 호출의 식은 비용)
+  - 새 게임 기준선을 쓰는 `RaceSex Menu` 닫힘(새 게임마다 한 번)
+- 운영체제 선점은 빼지 않는다. 정식 DLL로는 가릴 수 없어서다. 아래 표의 네 프로세스에서는 측정판 분석기의 선점 판정(밀려난 시간의 하한이 호출 시간의 절반 이상)에 걸린 호출도 없었다. 위 49.2µs 호출은 하한이 22.8µs로 46%라 판정에 걸리지 않았고, 평소 호출에 그대로 남는다.
+- 백분위는 기록기 `health.json`과 같은 계산(`tools/menu_trace.py`의 `statistics`)으로 낸다.
+- 정식 DLL의 `health.json`과 `check_store.py`의 20µs 경고는 지금처럼 전체 호출로 계산한다. 경고만 내고 판정에는 쓰지 않는다.
+
+같은 정의로 측정판 파일을 다시 계산했다. 계산은 `G:\skyrim-build\TulliusNovelist\menutrace\steady_p99.py <측정 파일…>`로 했고, 이 스크립트는 저장소의 `tools/menu_trace.py` 함수를 그대로 불러 쓴다.
+
+| 프로세스 | 전체 p99(표본) | 평소 호출 p99(표본) | 평소 호출 최대 | 뺀 호출 |
+|---|---|---|---|---|
+| 수정 확인 `game` 1회차(9.6절 `results3`) | 27µs(130) | 17µs(129) | 26.4µs | 처음 기록 33.6µs |
+| 수정 확인 `game` 2회차 | 17µs(127) | 14µs(126) | 16.8µs | 처음 기록 27.4µs |
+| 수정 확인 `game` 3회차 | 18µs(127) | 17µs(126) | 17.2µs | 처음 기록 35.2µs |
+| devbench 순서 재현(이 절) | 32µs(227) | 19µs(225) | 49.2µs | 처음 기록 43.8µs, 새 게임 기준선 31.9µs |
+
+**판정 갱신**: A3 ②의 `menu` 조건은 측정판 네 프로세스 모두 평소 호출 p99 14~19µs로 통과다. 메뉴 10종과 `Main`·`Loading`·`RaceSex` 전이는 9.9절에서 통과했으니 A3 ②는 통과다. devbench 순서 재현의 19µs는 여유가 1µs다. 1-2b 성능 실측(B3)에서 표본을 늘려 다시 본다.
+
+1-2a에 남은 것은 아래와 같다.
+
+- A3 ③ 지도에서 표지를 직접 눌러 하는 빠른 이동 한 번(사람이 하거나, devbench 입력이 되는 환경에서)
+- A4 `level`: 이 모드팩에서는 관측 수단이 없다. 경험치 체계가 바닐라인 환경에서 확인하거나 미확인으로 둔다.
 
 **멈춤 사건**: 새 게임에서 캐릭터 만들기 창을 닫은 직후(18:20:49) 게임이 멈췄다. SkyrimDiagHelper가 18:21:01에 멈춤 덤프와 보고서를 남겼다(`G:\TAKEALOOK\overwrite\SKSE\Plugins\Tullius Ctd Logs\SkyrimDiag_Hang_20261210_182101_323*`). 보고서 내용은 이렇다.
 
