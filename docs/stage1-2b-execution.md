@@ -127,9 +127,27 @@
 
 - 한 가지 변경: 1-2b 사건 종류(`damage`, `damage.dot`, `crisis`, `hit`, `parry`, `crit`, `disarm`, `kill`, `bowShot`, `action`, `spell.cast`, `shout`, `effect`, `soul.trap`, `anim`, `anim.actor`, `consume`, `poison.apply`, `equip.combat`, `barter.merchant`, `activate`, `lock`, `lock.picked`, `pickpocket`, `chest`, `furniture`, `stat`, P1에 따라 `stat.baseline`)를 사건 표에 확정한다. INI `[Hooks]`(`DamageHook`, `BigHitPct`)·`[Adapters]`(`ParryPlugin`, `HitTagPlugins`, `EffectIgnorePlugins`, `ItemNoisePlugins`, `AnimTags`)를 읽는다. 어댑터 표(이름, 종류 `plugin`·`tag`, `loaded`, `hits`)를 만들어 `health.json` `adapters`로 낸다. `CMakeLists.txt`의 판을 0.3.0으로 올린다.
 - 관찰할 결과: 게임을 켜면 `health.json`에 `adapters`가 있다. 플러그인 어댑터는 `kDataLoaded`에서 실제 파일명으로 조회한 `loaded`를 갖고, 로드되지 않은 플러그인의 필터는 꺼진다. 태그 어댑터는 `loaded: null`이다.
-- [ ] 단위 시험: 기존 `[General]` 네 키가 새 섹션을 더해도 그대로 읽힘. 새 키를 생략하거나 빈 값이면 설계 기본값(실제 파일명). 잘못된 값. 쉼표 목록과 접두사 `*`. 조회 대역은 실제 CommonLib처럼 파일명 전체가 같아야 성공(확장자 없는 이름은 실패), 일반·라이트·미로드 세 경우. `hits` 증가 함수
-- [ ] 실사용: devbench로 기준 세이브를 불러와 `health.json` `adapters`를 P0의 로드 순서 표와 대조
-- [ ] 성능: 시작 시 1회 작업이다. P0의 9.10절 조작 순서 시나리오에서 기존 싱크 p99가 기준선과 같은지 본다(차이 2µs 이내)
+
+### U0 구현 (12-11)
+
+- 구현: Sol 워커 2회(기반, 검토 반영). `Kind`는 기존 30개 번호를 그대로 두고 새 28개를 30~57에 붙였다. `Metric`은 29개에 22개를 더해 51개다(새 싱크·훅 출처마다 하나, `TESEquipEvent`·`TESDeathEvent`·메뉴처럼 기존 측정 지점이 재는 출처는 그대로 씀, 변신 재부착용 `race.switch` 포함). 측정판과 `health.json`은 같은 이름 표(`MetricName`)를 쓴다. INI 파서를 `recorder/core/Settings.*`로 옮겨 게임 없이 시험한다. 어댑터 표는 `recorder/core/Adapters.*`이고 `kDataLoaded`에서 싱크 등록 전에 한 번 만들어 게시한다. U2·U4는 `Recorder::Adapters()->FindLoadedPlugin(역할, form->GetFile(0))`로 `TESFile*` 포인터를 비교하고, U3는 `FindAnimTag`를 쓴다. 행의 `CountHit()`는 잠금·할당 없는 원자 증가다. U1은 `Recorder::Hooks()`로 `DamageHook`·`BigHitPct`를 읽는다. U4는 `Counts().statBaseline`에 `recorded`·`unsupportedRuntime`·`failed`를 넣는다(기본 `pending`, P1 결론의 생략 사유 자리).
+- 바뀐 동작 하나: `Kind`가 늘면서 큐의 gap(종류별 카운터 배열)이 커져 모든 큐 항목이 커졌다. gap만 따로 할당하고 그 바이트(`kItemBytes + sizeof(Gap)`)를 gap에만 매긴다. gap을 큐에 넣을 때 할당이 한 번 더 생긴다(드문 경로).
+- Sol 검토 2회(커밋 전 전체, 수정분). 전체 검토 지적 5건을 모두 반영했다. 시작 로그의 저장소 경로 노출(사용자 폴더 이름이 들어감)은 `StorePath=default|custom`으로 바꿨다. 경고 값은 64바이트로 자르고 경로 모양이면 가린다. 측정판의 `trace on` 경로도 뺐다. 그 밖에 잘못된 UTF-8 어댑터 이름 거부, 같은 역할 안의 대소문자 중복과 앞선 `prefix*`에 덮이는 태그 제거, `statBaseline` 자리, gap 바이트 고정 시험(가산을 빼면 `expected 792, got 304`로 실패함을 확인)을 넣었다. 수정분 검토 지적 2건 중 따옴표로 감싼 드라이브 상대 경로는 구분자가 없어 폴더 이름을 담을 수 없으므로 고치지 않았다. 다른 하나는 아래 한계로 남긴다.
+- 알려진 한계: CRT 로캘이 `en-US`면 CommonLib 조회의 `_strnicmp`가 일부 비ASCII UTF-8 바이트를 같은 글자로 본다. 그래서 같은 역할에 서로 다른 비ASCII 이름 둘을 넣으면 두 행이 같은 플러그인을 가리키고, 뒤 행의 `hits`는 0으로 남을 수 있다(Sol이 UCRT 호출로 확인, 게임 프로세스의 로캘은 미확인). 어댑터 기본값은 모두 ASCII다. 고치려면 core의 표 생성에서 조회 결과 포인터로 중복을 거른다.
+- [x] 단위 시험(`recorder_core_test`의 SettingsParsing·AdapterDiagnostics·StatBaselineDiagnostics·KindAndMetricNames·GapQueueBytes)
+  - 기존 `[General]` 네 키가 새 섹션 앞뒤 어디에 있어도 같게 읽힌다(BOM·CRLF 포함). 새 키를 생략하거나 비우면 실제 파일명 기본값이다.
+  - 잘못된 값(`DamageHook=2`, `BigHitPct`의 `abc`·`0`·`1.5`·`-1`·`nan`·`inf`, `ParryPlugin`의 쉼표·`*`, 잘못된 `*` 태그, 잘못된 UTF-8)은 키와 이유를 경고하고 기본값을 쓰거나 항목을 버린다. 쉼표 목록의 공백·빈 항목, 태그의 완전·접두사·ASCII 대소문자 무시 일치를 본다.
+  - 조회 대역은 CommonLib `TESDataHandler.cpp` 193·224행과 같은 규칙(길이 비교 뒤 `_strnicmp`)이다. 일반·라이트·미로드·확장자 없는 이름을 가른다. 같은 플러그인이 두 역할에 있으면 행과 `hits`가 따로다. 8스레드 동시 증가 80,000회가 정확하다. 표를 게시하기 전 `health.json`에는 `adapters`가 없다.
+  - 정식판·측정판·저널 진단판 빌드 경고 0, 정식판·측정판 `recorder_core_test`와 `verify.py` 통과.
+- [x] 실사용(12-11 07:14~07:55, devbench, 측정판 0.3.0, 4회, 결과 `G:\skyrim-build\TulliusNovelist\menutrace\results9-u0`)
+  - 모든 회에서 기본 플러그인 8개가 `loaded: true`다(P0의 라이트 플러그인 확인과 일치). 태그 35행은 `loaded: null`이다.
+  - 대조군으로 `ItemNoisePlugins`에 넣은 일반 플러그인 `Skyrim.esm`은 `true`, 설치하지 않은 `NotInstalledTN.esp`와 확장자 없는 `ParryAll`은 `false`였다.
+  - 시작 로그에 적용 설정과 행별 조회 결과가 `kDataLoaded` 때 한 줄씩 남는다. 검토 반영 뒤 측정판(`final`)에서는 `StorePath=default`, `trace on`에 경로가 없고, `health.json`에 `statBaseline: pending`이 있다.
+  - 회마다 정식 DLL·INI 복구를 해시로 확인했다.
+- [x] 성능(P0과 같은 S1 구간, 검토 반영 전 측정판 3회 대 P0 3회, 유실 0)
+  - 표본 100개 이상인 지점(cell, equip, external, item, location, poll)의 회별 p99 평균 차이는 −1.4~+0.1µs로 2µs 안이다.
+  - 표본 100개 미만인 지점(menu, questStage, questStartStop, fastTravel, death, combat 등)은 p99가 사실상 최댓값이라 참고로만 본다. questStage의 +10.2µs는 n=20인 한 회의 69.9µs 하나 때문이고, 나머지 두 회는 40.9·40.5µs로 P0(39.4~41.2)와 같다.
+  - P0 세 회끼리도 cell 3.3~9.3µs, poll 34~61µs로 흔들려 2µs 기준은 잡음보다 작다. 비교 도구는 평균 차이가 2µs를 넘으면 P0 최댓값+2µs 안인지 따로 표시한다(이번에는 해당 없음). 검토 반영분은 싱크 경로를 바꾸지 않아 다시 재지 않았다.
 
 ## U1 피해 훅
 
