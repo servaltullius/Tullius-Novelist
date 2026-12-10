@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Adapters.h"
 #include "Store.h"
 
 #include <condition_variable>
@@ -38,8 +39,12 @@ namespace recorder
 	{
 		questStartStop, questStatus, questStage, objective, location, discovered, cleared, cell, death,
 		bleedout, level, soul, book, skill, spell, combat, item, craft, sleep, wait, menu,
-		poll, save, writeRecord, fastTravel, questJournal, questInstance, equip, external, count
+		poll, save, writeRecord, fastTravel, questJournal, questInstance, equip, external,
+		damage, hit, crit, disarm, kill, bowShot, action, spellCast, shout, effect, soulTrap, anim,
+		raceSwitch, poisonApply, activate, lock, lockPicked, pickpocket, chest, furniture, stat,
+		statBaseline, count
 	};
+	std::string_view MetricName(Metric a_metric) noexcept;
 
 #if TN_MENU_TRACE
 	enum class MenuPhase : unsigned { lookup, observe, state, place, emit, baseline, count };
@@ -108,6 +113,7 @@ namespace recorder
 #endif
 
 	enum class ExternalRejection { oversize, badJson, badVersion, badSchema, count };
+	enum class StatBaselineStatus { pending, recorded, unsupportedRuntime, failed };
 
 	struct Diagnostics
 	{
@@ -116,16 +122,18 @@ namespace recorder
 		std::atomic_uint64_t journalEmpty{};
 		std::atomic_uint64_t questTextMissing{};
 		std::array<std::atomic_uint64_t, static_cast<std::size_t>(ExternalRejection::count)> externalRejected{};
+		std::atomic<StatBaselineStatus> statBaseline{ StatBaselineStatus::pending };
 	};
 
 	struct Options
 	{
 		std::filesystem::path root;
 		std::size_t queueBytes{ 4u * 1024 * 1024 };
-		std::string plugin{ "0.2.0" };
+		std::string plugin{ TN_RECORDER_VERSION };
 		std::string runtime;
 		Clock::time_point started{ Clock::now() };
 		std::size_t detailPerSec{ 200 };
+		HookSettings hooks{};
 	};
 
 	class Recorder
@@ -146,6 +154,9 @@ namespace recorder
 			BaselinePhase a_baselinePhase = BaselinePhase::initial);
 		void RecordGap(std::uint64_t a_epoch, Kind a_kind, GapReason a_reason);
 		Diagnostics& Counts() noexcept { return _diagnostics; }
+		const HookSettings& Hooks() const noexcept { return _options.hooks; }
+		void PublishAdapters(std::unique_ptr<const AdapterTable> a_adapters) noexcept;
+		const AdapterTable* Adapters() const noexcept { return _adapters.load(std::memory_order_acquire); }
 
 		template <std::ranges::input_range Quests>
 		void RecordCompletedQuests(std::uint64_t a_epoch, double a_gameDays, Quests&& a_quests)
@@ -249,13 +260,15 @@ namespace recorder
 			std::atomic_uint64_t maxNanoseconds{};
 		};
 
-		using Entry = std::variant<Run, QueuedEvent, Gap, PendingSave, End>;
+		// Keep the per-kind counters out of ordinary queue nodes.
+		using Entry = std::variant<Run, QueuedEvent, std::unique_ptr<const Gap>, PendingSave, End>;
 		struct Item
 		{
 			Entry entry;
 			std::size_t bytes;
 		};
 		static constexpr std::size_t kItemBytes = sizeof(Item) + 2 * sizeof(void*);
+		static constexpr std::size_t kGapBytes = kItemBytes + sizeof(Gap);
 
 		void BeginLocked(Start a_start, const Candidate& a_candidate, Id a_run, Id a_character, WallTime a_at);
 		void EndLocked(Reason a_reason);
@@ -286,6 +299,7 @@ namespace recorder
 		Store _store;
 		std::array<Histogram, static_cast<std::size_t>(Metric::count)> _perf;
 		Diagnostics _diagnostics;
+		std::atomic<const AdapterTable*> _adapters{};
 		std::thread _writer;
 	};
 }

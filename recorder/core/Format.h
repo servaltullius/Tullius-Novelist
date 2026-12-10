@@ -57,7 +57,10 @@ namespace recorder
 		baseline, questCompleted, questState, questStage, questObjective, location, discovered,
 		cleared, cell, death, bleedout, level, soul, book, skill, spell, combat, item, craft,
 		party, rest, menu, fastTravel, questJournal, questInstance, worldTime, weather,
-		equipSnapshot, playerState, external, count
+		equipSnapshot, playerState, external,
+		damage, damageDot, crisis, hit, parry, crit, disarm, kill, bowShot, action, spellCast,
+		shout, effect, soulTrap, anim, animActor, consume, poisonApply, equipCombat, barterMerchant,
+		activate, lock, lockPicked, pickpocket, chest, furniture, stat, statBaseline, count
 	};
 
 	Id NewId();

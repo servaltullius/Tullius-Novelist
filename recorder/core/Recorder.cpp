@@ -11,6 +11,21 @@ namespace recorder
 {
 	using namespace std::chrono_literals;
 
+	std::string_view MetricName(Metric a_metric) noexcept
+	{
+		constexpr std::array names{
+			"questStartStop", "questStatus", "questStage", "objective", "location", "discovered", "cleared", "cell",
+			"death", "bleedout", "level", "soul", "book", "skill", "spell.learned", "combat", "item",
+			"craft", "sleep", "wait", "menu", "poll", "save", "writeRecord", "fastTravel",
+			"quest.journal", "quest.instance", "equip", "external",
+			"damage", "hit", "crit", "disarm", "kill", "bowShot", "action", "spell.cast", "shout",
+			"effect", "soul.trap", "anim", "race.switch", "poison.apply", "activate", "lock", "lock.picked",
+			"pickpocket", "chest", "furniture", "stat", "stat.baseline"
+		};
+		static_assert(names.size() == static_cast<std::size_t>(Metric::count));
+		return names[static_cast<std::size_t>(a_metric)];
+	}
+
 #if TN_MENU_TRACE
 	constinit thread_local MenuTraceSignals* g_menuTraceSignals{};
 
@@ -87,6 +102,16 @@ namespace recorder
 		}
 		_ready.notify_one();
 		_writer.join();
+		delete _adapters.load(std::memory_order_relaxed);
+	}
+
+	void Recorder::PublishAdapters(std::unique_ptr<const AdapterTable> a_adapters) noexcept
+	{
+		const AdapterTable* expected = nullptr;
+		if (_adapters.compare_exchange_strong(expected, a_adapters.get(),
+			std::memory_order_release, std::memory_order_relaxed)) {
+			a_adapters.release();  // The recorder keeps the table alive until after its writer joins.
+		}
 	}
 
 	void Recorder::PreLoad()
@@ -243,7 +268,7 @@ namespace recorder
 	void Recorder::FlushGapLocked()
 	{
 		if (_gap.first) {
-			EnqueueLocked(_gap);
+			EnqueueLocked(std::make_unique<const Gap>(_gap), sizeof(Gap));
 			_gap = {};
 		}
 	}
@@ -252,7 +277,7 @@ namespace recorder
 	{
 		if (_gap.first && _gap.reason != a_reason) {
 			const auto limit = _options.queueBytes;
-			if (kItemBytes <= limit && _queuedBytes <= limit - kItemBytes) {
+			if (kGapBytes <= limit && _queuedBytes <= limit - kGapBytes) {
 				FlushGapLocked();
 			} else {
 				_gap.reason = GapReason::queue;
@@ -302,7 +327,7 @@ namespace recorder
 			return std::nullopt;
 		}
 
-		const auto cost = kItemBytes + textBytes + (_gap.first ? kItemBytes : 0);
+		const auto cost = kItemBytes + textBytes + (_gap.first ? kGapBytes : 0);
 		if (cost > limit || _queuedBytes > limit - cost) {
 			RecordGapLocked(a_event.kind, GapReason::queue);
 			return std::nullopt;
@@ -393,13 +418,6 @@ namespace recorder
 
 	void Recorder::WriteHealth()
 	{
-		constexpr std::array names{
-			"questStartStop", "questStatus", "questStage", "objective", "location", "discovered", "cleared", "cell",
-			"death", "bleedout", "level", "soul", "book", "skill", "spell.learned", "combat", "item",
-			"craft", "sleep", "wait", "menu", "poll", "save", "writeRecord", "fastTravel",
-			"quest.journal", "quest.instance", "equip", "external"
-		};
-		static_assert(names.size() == static_cast<std::size_t>(Metric::count));
 		std::string report = "{";
 		for (std::size_t i = 0; i < _perf.size(); ++i) {
 			const auto& stats = _perf[i];
@@ -428,15 +446,23 @@ namespace recorder
 			}
 			report += std::format(
 				R"("{}":{{"n":{},"p50us":{},"p95us":{},"p99us":{},"maxUs":{}}})",
-				names[i], total, percentile(50), percentile(95), percentile(99), max);
+				MetricName(static_cast<Metric>(i)), total, percentile(50), percentile(95), percentile(99), max);
 		}
 		report += '}';
 		const auto& rejected = _diagnostics.externalRejected;
-		const auto diagnostics = std::format(
-			R"("journalMismatch":{},"journalDropped":{},"journalEmpty":{},"questTextMissing":{},"externalRejected":{{"oversize":{},"badJson":{},"badVersion":{},"badSchema":{}}})",
+		constexpr std::array statBaselineNames{ "pending", "recorded", "unsupportedRuntime", "failed" };
+		const auto statBaseline = _diagnostics.statBaseline.load(std::memory_order_relaxed);
+		auto diagnostics = std::format(
+			R"("journalMismatch":{},"journalDropped":{},"journalEmpty":{},"questTextMissing":{},)"
+			R"("externalRejected":{{"oversize":{},"badJson":{},"badVersion":{},"badSchema":{}}},"statBaseline":"{}")",
 			_diagnostics.journalMismatch.load(), _diagnostics.journalDropped.load(),
 			_diagnostics.journalEmpty.load(), _diagnostics.questTextMissing.load(),
-			rejected[0].load(), rejected[1].load(), rejected[2].load(), rejected[3].load());
+			rejected[0].load(), rejected[1].load(), rejected[2].load(), rejected[3].load(),
+			statBaselineNames[static_cast<std::size_t>(statBaseline)]);
+		if (const auto* adapters = Adapters()) {
+			diagnostics += R"(,"adapters":)";
+			adapters->AppendJson(diagnostics);
+		}
 		_store.Health(report, _queuePeak.load(std::memory_order_relaxed), diagnostics);
 	}
 
@@ -494,9 +520,10 @@ namespace recorder
 				}
 				_store.Append(Line(std::move(text)));
 			} else if (_store.Open()) {
+				const auto& gap = *a_value;
 				std::string counts = "{";
-				for (std::size_t i = 0; i < a_value.counts.size(); ++i) {
-					if (const auto n = a_value.counts[i]) {
+				for (std::size_t i = 0; i < gap.counts.size(); ++i) {
+					if (const auto n = gap.counts[i]) {
 						if (counts.size() > 1) {
 							counts += ',';
 						}
@@ -505,7 +532,7 @@ namespace recorder
 				}
 				counts += '}';
 				_store.Append(Line(std::format(R"({{"k":"gap","first":{},"last":{},"n":{},"reason":"{}")",
-					a_value.first, a_value.last, counts, Name(a_value.reason))));
+					gap.first, gap.last, counts, Name(gap.reason))));
 			}
 		}, a_entry);
 	}

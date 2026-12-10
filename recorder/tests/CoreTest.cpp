@@ -38,6 +38,11 @@ namespace recorder
 			const auto lock = Lock(a_recorder);
 			return a_recorder._queuedBytes;
 		}
+
+		static constexpr std::size_t GapQueueBytes()
+		{
+			return Recorder::kItemBytes + sizeof(Recorder::Gap);
+		}
 	};
 }
 
@@ -92,6 +97,264 @@ namespace
 	bool Contains(std::string_view a_text, std::string_view a_part)
 	{
 		return a_text.find(a_part) != std::string_view::npos;
+	}
+
+	void SettingsParsing()
+	{
+		constexpr std::string_view general =
+			"[General]\r\nEnabled=0\r\nStorePath=\"store path\"\r\nQueueKB=128\r\nDetailPerSec=4\r\n";
+		constexpr std::string_view newSections = "[Hooks]\nDamageHook=0\nBigHitPct=1\n"
+			"[Adapters]\nEnabled=1\nQueueKB=512\nStorePath=ignored\nDetailPerSec=0\n";
+		for (const auto& ini : { std::string("\xef\xbb\xbf") + std::string(general) + std::string(newSections),
+			std::string(newSections) + std::string(general) }) {
+			const auto settings = ParseSettings(ini);
+			Require(!settings.enabled && settings.store == "store path" && !settings.invalidStorePath &&
+				settings.queueBytes == 256 * 1024 && settings.detailPerSec == 20, "General parsing changed with new sections");
+			Require(!settings.hooks.damageHook && settings.hooks.bigHitPct == 1 && settings.warnings.empty(),
+				"valid Hooks values were not accepted");
+		}
+		const auto generalEdges = ParseSettings("[General]\nEnabled=\nStorePath=\xff\nQueueKB=abc\nDetailPerSec=0\n");
+		Require(generalEdges.enabled && generalEdges.store.empty() && generalEdges.invalidStorePath &&
+			generalEdges.queueBytes == 4096 * 1024 && generalEdges.detailPerSec == 0, "General fallback behavior changed");
+
+		const AdapterNames expectedDefaults{{
+			{ "ParryAll.esp" },
+			{ "ProjectBroHesThere.esp", "ParagonPerks.esp", "CalamityAffixes.esp", "DynamicBlockHit.esp" },
+			{ "HeightSizeFix.esp" },
+			{ "hideQuestItems.esp", "buy and sell torches.esp" },
+			{ "TKDR_DodgeStart", "TKDR_IframeEnd", "TKDR_DodgeEnd", "TkDodgeStop",
+				"MSL_SmallStaggerInitiateOpen", "MSL_MediumStaggerInitiateOpen", "MSL_LargeStaggerInitiateOpen",
+				"MSL_LargestStaggerInitiateOpen", "MSL_SmallStaggerTriggerOpen", "MSL_MediumStaggerTriggerOpen",
+				"MSL_LargeStaggerTriggerOpen", "MSL_LargestStaggerTriggerOpen", "MSL_RecovWinOpen", "MSL_RecovWinClose",
+				"staggerStop", "blockStartOut", "blockStop", "SBF_BlockStart", "SBF_BlockStop", "Maxsu_BlockHitWinOpen",
+				"MCO_AttackInitiate", "SBF_NormalAttackStart", "SBF_PowerAttackStart", "SBF_BowAttackStart",
+				"SBF_BashStart", "SBF_BashStop", "weaponSwing", "preHitFrame", "HitFrame", "bowDrawStart", "BowDrawn",
+				"BowRelease", "arrowRelease", "SkyParkour_Start", "SkyParkour_Stop" }
+		}};
+		for (const auto ini : { "", "[Hooks]\nDamageHook= \t\nBigHitPct=\n[Adapters]\nParryPlugin=\n"
+			"HitTagPlugins=\nEffectIgnorePlugins=\nItemNoisePlugins=\nAnimTags=\n" }) {
+			const auto settings = ParseSettings(ini);
+			Require(settings.hooks.damageHook && settings.hooks.bigHitPct == 0.25 && settings.warnings.empty(),
+				"missing or blank Hooks values did not use defaults");
+			Require(settings.adapters == expectedDefaults, "missing or blank Adapters values did not use defaults");
+		}
+
+		for (const auto value : { "abc", "0", "1.5", "-1", "0.25tail", "nan", "inf" }) {
+			const auto settings = ParseSettings(std::format("[Hooks]\nDamageHook=2\nBigHitPct={}\n", value));
+			Require(settings.hooks.damageHook && settings.hooks.bigHitPct == 0.25 && settings.warnings.size() == 2 &&
+				Contains(settings.warnings[0], "DamageHook \"2\" (expected 0 or 1)") &&
+				Contains(settings.warnings[1], std::format("BigHitPct \"{}\" (expected a number in (0, 1])", value)),
+				"invalid Hooks values did not fall back with a key and reason");
+		}
+		const std::string prefix(63, 'x');
+		const auto longValue = prefix + "\xea\xb0\x80" + std::string(200, 'y');
+		const auto bounded = ParseSettings(std::format("[Hooks]\nDamageHook={}\nBigHitPct=Z:\\private\\settings\n", longValue));
+		Require(bounded.warnings == std::vector<std::string>{
+			std::format("Ignoring DamageHook \"{}\" [266 bytes] (expected 0 or 1)", prefix),
+			"Ignoring BigHitPct \"<path omitted>\" (expected a number in (0, 1])" },
+			"logged settings warnings exposed a path or did not truncate on a UTF-8 boundary");
+		std::cout << "settings log: 266-byte value truncated at a 63-byte UTF-8 boundary, path omitted\n";
+
+		for (const auto value : { "a.esp,b.esp", "a*.esp" }) {
+			const auto settings = ParseSettings(std::format("[Adapters]\nParryPlugin={}\n", value));
+			Require(settings.adapters == expectedDefaults && settings.warnings.size() == 1 &&
+				Contains(settings.warnings[0], "ParryPlugin") && Contains(settings.warnings[0], "comma or wildcard"),
+				"invalid ParryPlugin did not fall back with a key and reason");
+		}
+		const auto invalidUtf8 = ParseSettings("[Adapters]\nParryPlugin=Broken\xff.esp\nHitTagPlugins=A\xff.esp,Keep.esp\n"
+			"EffectIgnorePlugins=\xc0\xaf\nItemNoisePlugins=\xed\xa0\x80\nAnimTags=Keep,\xf4\x90\x80\x80\n");
+		const AdapterNames expectedUtf8{{ { "ParryAll.esp" }, { "Keep.esp" }, {}, {}, { "Keep" } }};
+		Require(invalidUtf8.adapters == expectedUtf8 && invalidUtf8.warnings.size() == expectedUtf8.size(),
+			"invalid UTF-8 was kept or valid entries in the same list were lost");
+		for (std::size_t i = 0; i < invalidUtf8.warnings.size(); ++i) {
+			Require(Contains(invalidUtf8.warnings[i], Name(static_cast<AdapterRole>(i))) &&
+				Contains(invalidUtf8.warnings[i], "expected valid UTF-8"), "invalid UTF-8 warning lacks key or reason");
+		}
+		std::cout << "settings adapters: invalid UTF-8 rejected in all roles, ParryPlugin falls back\n";
+
+		const auto settings = ParseSettings("[Hooks]\nBigHitPct=0.125\n[Adapters]\nParryPlugin= Custom.esp\n"
+			"HitTagPlugins= , A.esp , a*.esp, , B.esl ,\nEffectIgnorePlugins= bad*.esp\n"
+			"ItemNoisePlugins= *, a name.esp\nAnimTags= TkDodgeStop, , MSL_*, X**, A*B, *Tail, *,\n");
+		const AdapterNames expectedCustom{{
+			{ "Custom.esp" }, { "A.esp", "B.esl" }, {}, { "a name.esp" }, { "TkDodgeStop", "MSL_*" }
+		}};
+		Require(settings.hooks.bigHitPct == 0.125 && settings.adapters == expectedCustom && settings.warnings.size() == 7,
+			"list blanks, whitespace or invalid entries were not handled separately");
+		for (std::size_t i = 0; i < 3; ++i) {
+			Require(Contains(settings.warnings[i], Name(static_cast<AdapterRole>(i + 1))) &&
+				Contains(settings.warnings[i], "invalid in plugin names"), "invalid plugin list entry warning lacks key or reason");
+		}
+		for (std::size_t i = 3; i < settings.warnings.size(); ++i) {
+			Require(Contains(settings.warnings[i], "AnimTags") && Contains(settings.warnings[i], "one wildcard"),
+				"invalid animation pattern warning lacks key or reason");
+		}
+		Require(MatchesAnimTag("TkDodgeStop", "tkdodgeSTOP") && !MatchesAnimTag("TkDodgeStop", "TkDodgeStop2") &&
+			MatchesAnimTag("MSL_*", "msl_Trigger") && MatchesAnimTag("MSL_*", "msl_") &&
+			!MatchesAnimTag("MSL_*", "MSL") && !MatchesAnimTag("MSL_*", "xMSL_Trigger") &&
+			!MatchesAnimTag("*", "anything") && !MatchesAnimTag("A*B", "A*B") &&
+			!MatchesAnimTag("\xc3\x84", "\xc3\xa4"), "animation tag matching changed exact, prefix or ASCII rules");
+		std::cout << "settings: General order and fallbacks, Hooks validation, adapter defaults, CSV and ASCII tag patterns\n";
+	}
+
+	std::string ReadHealth(const std::filesystem::path& a_store)
+	{
+		std::ifstream file(a_store / "health.json", std::ios::binary);
+		Require(static_cast<bool>(file), "could not open health.json");
+		return { std::istreambuf_iterator<char>(file), {} };
+	}
+
+	void AdapterDiagnostics(const std::filesystem::path& a_root)
+	{
+		struct Plugin { const char* name; };
+		const Plugin full[] = { { "Loaded.esp" } };
+		const Plugin light[] = { { "LightFlagged.esp" } };
+		const Plugin unloaded{ "Unloaded.esp" };
+		const auto lookup = [](std::span<const Plugin> a_files, std::string_view a_name) -> const void* {
+			for (const auto& plugin : a_files) {
+				// TESDataHandler's loaded full and light lists both check length, then _strnicmp.
+				if (a_name.size() == std::char_traits<char>::length(plugin.name) &&
+					_strnicmp(plugin.name, a_name.data(), a_name.size()) == 0) {
+					return &plugin;
+				}
+			}
+			return nullptr;
+		};
+		const auto settings = ParseSettings("[Adapters]\nParryPlugin=LoAdEd.EsP\n"
+			"HitTagPlugins=lightflagged.esp, LIGHTFLAGGED.ESP, Unloaded.esp, Loaded, LoAdEd.EsP, loaded.esp, LoAdEd.EsP\n"
+			"EffectIgnorePlugins=,,,\nItemNoisePlugins=,,\n"
+			"AnimTags=Exact, eXACT, Exact*, MSL_*, msl_Trigger, MsL_Trigger*, msl_*, quote\"tag, Tag\xff, Tag\xef\xbf\xbd\n");
+		Require(settings.warnings.size() == 8 && std::ranges::count_if(settings.warnings, [](const auto& a_warning) {
+			return Contains(a_warning, "already matched by an earlier entry");
+		}) == 7, "overlapping adapter entries were not individually warned");
+		const auto before = a_root / "adapters-before";
+		{
+			Recorder recorder({ .root = before, .runtime = "test" });
+			Require(!recorder.Adapters(), "adapter table was visible before publication");
+			recorder.NewGame();
+		}
+		Require(!Contains(ReadHealth(before), "\"adapters\""), "adapters appeared before the table was built");
+
+		const auto after = a_root / "adapters-after";
+		{
+			unsigned fullLookups = 0;
+			unsigned lightLookups = 0;
+			Recorder recorder({ .root = after, .runtime = "test" });
+			recorder.PublishAdapters(std::make_unique<const AdapterTable>(settings.adapters,
+				[&](std::string_view a_name) { ++fullLookups; return lookup(full, a_name); },
+				[&](std::string_view a_name) { ++lightLookups; return lookup(light, a_name); }));
+			const auto* table = recorder.Adapters();
+			Require(table && fullLookups == 5 && lightLookups == 3, "loaded lookup order or distinct rows are wrong");
+			const auto* parry = table->FindLoadedPlugin(AdapterRole::parryPlugin, &full[0]);
+			const auto* samePlugin = table->FindLoadedPlugin(AdapterRole::hitTagPlugins, &full[0]);
+			const auto* lightPlugin = table->FindLoadedPlugin(AdapterRole::hitTagPlugins, &light[0]);
+			const auto* tag = table->FindAnimTag("msl_Trigger");
+			Require(parry && samePlugin && parry != samePlugin && parry->Name() == "LoAdEd.EsP" &&
+				parry->Loaded() == true && samePlugin->Loaded() == true && lightPlugin && lightPlugin->Loaded() == true,
+				"full and light plugins or distinct adapter roles were not resolved");
+			const auto& hits = table->Rows(AdapterRole::hitTagPlugins);
+			Require(hits.size() == 4 && hits[1].Loaded() == false && hits[2].Loaded() == false &&
+				!table->FindLoadedPlugin(AdapterRole::hitTagPlugins, &unloaded) &&
+				!table->FindLoadedPlugin(AdapterRole::hitTagPlugins, nullptr) &&
+				!table->FindLoadedPlugin(AdapterRole::parryPlugin, &light[0]),
+				"unloaded, extensionless or other-role plugin entered the filter");
+			const auto* exact = table->FindAnimTag("EXACT");
+			const auto* extension = table->FindAnimTag("ExactExtension");
+			Require(tag && tag->Name() == "MSL_*" && !tag->Loaded() && exact && exact->Name() == "Exact" &&
+				extension && extension->Name() == "Exact*", "tag order, pattern resolution or tag load state is wrong");
+			recorder.NewGame();
+			constexpr unsigned threadCount = 8;
+			constexpr unsigned increments = 10000;
+			std::barrier start(threadCount);
+			std::array<std::jthread, threadCount> producers;
+			for (auto& thread : producers) {
+				thread = std::jthread([&] {
+					start.arrive_and_wait();
+					for (unsigned i = 0; i < increments; ++i) {
+						parry->CountHit();
+						tag->CountHit();
+					}
+				});
+			}
+			for (auto& thread : producers) {
+				thread.join();
+			}
+			lightPlugin->CountHit();
+			Require(parry->Hits() == threadCount * increments && tag->Hits() == threadCount * increments &&
+				samePlugin->Hits() == 0, "concurrent hits were lost or counted in another role");
+		}
+		constexpr auto expected =
+			R"("adapters":{"ParryPlugin":{"LoAdEd.EsP":{"kind":"plugin","loaded":true,"hits":80000}},)"
+			R"("HitTagPlugins":{"lightflagged.esp":{"kind":"plugin","loaded":true,"hits":1},)"
+			R"("Unloaded.esp":{"kind":"plugin","loaded":false,"hits":0},"Loaded":{"kind":"plugin","loaded":false,"hits":0},)"
+			R"("LoAdEd.EsP":{"kind":"plugin","loaded":true,"hits":0}},"EffectIgnorePlugins":{},"ItemNoisePlugins":{},)"
+			R"("AnimTags":{"Exact":{"kind":"tag","loaded":null,"hits":0},"Exact*":{"kind":"tag","loaded":null,"hits":0},)"
+			R"("MSL_*":{"kind":"tag","loaded":null,"hits":80000},"quote\"tag":{"kind":"tag","loaded":null,"hits":0},)"
+			"\"Tag\xef\xbf\xbd\":{\"kind\":\"tag\",\"loaded\":null,\"hits\":0}}}}\n";
+		const auto health = ReadHealth(after);
+		Require(health.ends_with(expected), "health.json adapter roles, names, kinds, load states or hits are wrong");
+		std::cout << "adapters: full/light/unloaded and extensionless lookups, role isolation, 80000 concurrent hits, health JSON\n";
+		std::cout << "adapters: seven same-role overlaps skipped, original UTF-8 key kept once in health.json\n";
+	}
+
+	void StatBaselineDiagnostics(const std::filesystem::path& a_root)
+	{
+		constexpr std::pair<StatBaselineStatus, std::string_view> states[]{
+			{ StatBaselineStatus::pending, "pending" }, { StatBaselineStatus::recorded, "recorded" },
+			{ StatBaselineStatus::unsupportedRuntime, "unsupportedRuntime" }, { StatBaselineStatus::failed, "failed" }
+		};
+		for (const auto& [state, name] : states) {
+			const auto store = a_root / std::format("stat-baseline-{}", name);
+			{
+				Recorder recorder({ .root = store, .runtime = "test" });
+				if (state != StatBaselineStatus::pending) {
+					recorder.Counts().statBaseline.store(state);
+				}
+				recorder.NewGame();
+			}
+			Require(Contains(ReadHealth(store), std::format(R"("statBaseline":"{}")", name)),
+				"stat baseline status missing or wrong in health.json");
+		}
+		std::cout << "statBaseline health.json: pending by default, recorded, unsupportedRuntime, failed\n";
+	}
+
+	void KindAndMetricNames()
+	{
+		constexpr std::pair<Kind, std::string_view> kinds[]{
+			{ Kind::baseline, "baseline" }, { Kind::questCompleted, "quest.completed" }, { Kind::questState, "quest.state" },
+			{ Kind::questStage, "quest.stage" }, { Kind::questObjective, "quest.objective" }, { Kind::location, "location" },
+			{ Kind::discovered, "discovered" }, { Kind::cleared, "cleared" }, { Kind::cell, "cell" }, { Kind::death, "death" },
+			{ Kind::bleedout, "bleedout" }, { Kind::level, "level" }, { Kind::soul, "soul" }, { Kind::book, "book" },
+			{ Kind::skill, "skill" }, { Kind::spell, "spell.learned" }, { Kind::combat, "combat" }, { Kind::item, "item" },
+			{ Kind::craft, "craft" }, { Kind::party, "party" }, { Kind::rest, "rest" }, { Kind::menu, "menu" },
+			{ Kind::fastTravel, "fastTravel" }, { Kind::questJournal, "quest.journal" }, { Kind::questInstance, "quest.instance" },
+			{ Kind::worldTime, "world.time" }, { Kind::weather, "weather" }, { Kind::equipSnapshot, "equip.snapshot" },
+			{ Kind::playerState, "player.state" }, { Kind::external, "external" },
+			{ Kind::damage, "damage" }, { Kind::damageDot, "damage.dot" }, { Kind::crisis, "crisis" }, { Kind::hit, "hit" },
+			{ Kind::parry, "parry" }, { Kind::crit, "crit" }, { Kind::disarm, "disarm" }, { Kind::kill, "kill" },
+			{ Kind::bowShot, "bowShot" }, { Kind::action, "action" }, { Kind::spellCast, "spell.cast" },
+			{ Kind::shout, "shout" }, { Kind::effect, "effect" }, { Kind::soulTrap, "soul.trap" }, { Kind::anim, "anim" },
+			{ Kind::animActor, "anim.actor" }, { Kind::consume, "consume" }, { Kind::poisonApply, "poison.apply" },
+			{ Kind::equipCombat, "equip.combat" }, { Kind::barterMerchant, "barter.merchant" }, { Kind::activate, "activate" },
+			{ Kind::lock, "lock" }, { Kind::lockPicked, "lock.picked" }, { Kind::pickpocket, "pickpocket" }, { Kind::chest, "chest" },
+			{ Kind::furniture, "furniture" }, { Kind::stat, "stat" }, { Kind::statBaseline, "stat.baseline" }
+		};
+		static_assert(std::size(kinds) == static_cast<std::size_t>(Kind::count));
+		for (std::size_t i = 0; i < std::size(kinds); ++i) {
+			const auto [kind, name] = kinds[i];
+			Require(static_cast<std::size_t>(kind) == i && Name(kind) == name, "Kind number or serialized name changed");
+		}
+		std::array<std::string_view, static_cast<std::size_t>(Metric::count)> names;
+		for (std::size_t i = 0; i < names.size(); ++i) {
+			const auto metric = static_cast<Metric>(i);
+			names[i] = MetricName(metric);
+			Require(!names[i].empty() && names[i] != "load" && names[i] != "revert", "invalid or trace-only metric name");
+#if TN_MENU_TRACE
+			Require(TraceMetricName(metric) == names[i], "trace and health metric names diverged");
+#endif
+		}
+		std::ranges::sort(names);
+		Require(std::ranges::adjacent_find(names) == names.end(), "duplicate metric name");
+		std::cout << "event names: 30 existing Kind numbers, 28 new names, " << names.size() << " distinct metrics\n";
 	}
 
 #if TN_MENU_TRACE
@@ -790,6 +1053,32 @@ namespace
 		std::cout << "A1 detail: queue precedence, mixed gaps, safe cutoffs, renewed and unlimited budget\n";
 	}
 
+	void GapQueueBytes(const std::filesystem::path& a_root)
+	{
+		auto file = std::make_unique<GateFile>();
+		auto* gate = file.get();
+		Recorder recorder({ .root = a_root, .runtime = "test" }, std::move(file));
+		recorder.NewGame();
+		Require(EventAt(recorder, 1) == 1, "could not pin the writer before measuring gap bytes");
+		gate->Wait();
+
+		const auto epoch = recorder.Observe().epoch;
+		const auto before = RecorderTestAccess::QueueBytes(recorder);
+		recorder.RecordGap(epoch, Kind::level, GapReason::queue);
+		const auto pending = RecorderTestAccess::QueueBytes(recorder);
+		recorder.RecordGap(epoch, Kind::external, GapReason::oversize);
+		const auto flushed = RecorderTestAccess::QueueBytes(recorder);
+		gate->Release();
+
+		Require(pending == before, "pending gap charged queue bytes before it was enqueued");
+		constexpr auto expected = RecorderTestAccess::GapQueueBytes();
+		const auto charged = flushed - pending;
+		if (charged != expected) {
+			throw std::runtime_error(std::format("gap queue bytes: expected {}, got {}", expected, charged));
+		}
+		std::cout << "gap queue bytes: one queued gap charged " << charged << " (kItemBytes + sizeof(Gap))\n";
+	}
+
 	void BoundedGapSwitches(const std::filesystem::path& a_root, std::ostream& a_points,
 		GapReason a_firstReason, Kind a_secondKind, GapReason a_secondReason)
 	{
@@ -1361,6 +1650,10 @@ int wmain(int argc, wchar_t* argv[])
 		Require(std::filesystem::create_directories(root), "test output directory must be new");
 		std::ofstream points(root / "points.tsv");
 		Require(static_cast<bool>(points), "could not create point manifest");
+		SettingsParsing();
+		AdapterDiagnostics(root);
+		StatBaselineDiagnostics(root);
+		KindAndMetricNames();
 		Condition1State(root / "state");
 		Condition1Baseline(root / "baseline");
 		Condition1CompletedQuests(root / "completed-quests", points);
@@ -1373,6 +1666,7 @@ int wmain(int argc, wchar_t* argv[])
 		Condition4Schema(root / "future");
 		DetailQueueLimit(root / "detail-queue", points);
 		DetailBudget(root / "detail-budget", points);
+		GapQueueBytes(root / "gap-queue-bytes");
 		BoundedGapSwitches(root / "gap-queue-oversize", points, GapReason::queue, Kind::external, GapReason::oversize);
 		BoundedGapSwitches(root / "gap-queue-budget", points, GapReason::queue, Kind::menu, GapReason::budget);
 		BoundedGapSwitches(root / "gap-budget-oversize", points, GapReason::budget, Kind::external, GapReason::oversize);

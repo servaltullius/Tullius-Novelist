@@ -49,7 +49,11 @@ namespace recorder
 			"location", "discovered", "cleared", "cell", "death", "bleedout", "level", "soul",
 			"book", "skill", "spell.learned", "combat", "item", "craft", "party", "rest", "menu",
 			"fastTravel", "quest.journal", "quest.instance", "world.time", "weather", "equip.snapshot",
-			"player.state", "external"
+			"player.state", "external",
+			"damage", "damage.dot", "crisis", "hit", "parry", "crit", "disarm", "kill", "bowShot",
+			"action", "spell.cast", "shout", "effect", "soul.trap", "anim", "anim.actor", "consume",
+			"poison.apply", "equip.combat", "barter.merchant", "activate", "lock", "lock.picked",
+			"pickpocket", "chest", "furniture", "stat", "stat.baseline"
 		};
 		static_assert(names.size() == static_cast<std::size_t>(Kind::count));
 		return names.at(static_cast<std::size_t>(a_kind));
