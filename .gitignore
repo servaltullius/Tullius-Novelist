@@ -25,3 +25,7 @@ vcpkg_installed/
 .claude/settings.local.json
 *.log
 *.tmp
+__pycache__/
+
+# Local trial materials (real play records)
+trials/
