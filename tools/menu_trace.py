@@ -14,6 +14,7 @@ SUB_FIELDS = ("entityNs", "entityCount", "keyFileNs", "keyFormatNs", "nameNs", "
               *EMIT_FIELDS)
 LINEAR_BUCKETS = 1024
 LIMIT_NS = 20_000
+TRACE_TAIL_NOTE = "종료 직전 1초 안의 호출과 유실은 파일에 없을 수 있습니다."
 
 
 def timestamp(value):
@@ -53,7 +54,7 @@ def read_stages(path):
 
 def classify(row, preempted_lower_bound):
     wall = row["wallNs"]
-    if preempted_lower_bound is not None and preempted_lower_bound >= wall / 2:
+    if is_preempted(wall, preempted_lower_bound):
         return "preempted"
     longest = max(PHASES, key=lambda phase: row[f"{phase}Ns"])
     elapsed = row[f"{longest}Ns"]
@@ -66,17 +67,40 @@ def classify(row, preempted_lower_bound):
     return longest
 
 
+def preemption_times(wall, outer, cycles, hz):
+    if not hz or hz <= 0 or cycles is None:
+        return None, None
+    residual = outer - cycles / hz * 1e9
+    # Time outside Timing could account for part of the residual.
+    return residual, max(0, residual - (outer - wall))
+
+
+def is_preempted(wall, lower_bound):
+    return lower_bound is not None and lower_bound > 0 and lower_bound >= wall / 2
+
+
 def read_trace(path, timelines):
-    with path.open(encoding="utf-8-sig") as source:
-        header = json.loads(source.readline())
+    with path.open("rb") as source:
+        header = json.loads(source.readline().decode("utf-8-sig"))
         started = timestamp(header["startedUtc"])
         pid, hz = header["pid"], header["tscHz"]
+        unified = header.get("schema") == 1 and "mode" in header
+        if unified:
+            header["dropped"] = None
         times, stages = timelines.get(pid, ((), ()))
         rows = []
         for line in source:
             if not line.strip():
                 continue
-            row = json.loads(line)
+            if unified and not line.endswith(b"\n"):
+                header["truncatedTail"] = True
+                break
+            row = json.loads(line.decode("utf-8"))
+            if unified:
+                if row["type"] == "status":
+                    header["dropped"] = row["dropped"]
+                if row["type"] != "call" or row["metric"] != "menu":
+                    continue
             wall = row["wallNs"]
             timed = row.get("timed", wall != 0)
             row["otherNs"] = wall - sum(row[f"{phase}Ns"] for phase in PHASES)
@@ -87,18 +111,18 @@ def read_trace(path, timelines):
                 row["emitOtherNs"] = row["emitNs"] - sum(sub[field] for field in EMIT_FIELDS)
             at = started + timedelta(milliseconds=row["t"])
             index = bisect_right(times, at) - 1
-            residual = preempted_lower_bound = None
-            if hz and hz > 0 and row["cycles"] is not None:
-                outer = row["outerNs"]
-                residual = outer - row["cycles"] / hz * 1e9
-                # The entire interval outside Timing could account for part of the residual.
-                preempted_lower_bound = max(0, residual - (outer - wall))
+            outer = row["outerNs"] if hz and hz > 0 and row["cycles"] is not None else wall
+            residual, preempted_lower_bound = preemption_times(wall, outer, row["cycles"], hz)
             rows.append(dict(row, trace=str(path), pid=pid, utc=at.isoformat().replace("+00:00", "Z"),
                              stage=stages[index] if index >= 0 else None, timed=timed, residualNs=residual,
                              descheduledNs=max(0, residual) if residual is not None else None,
                              timingPreemptedLowerBoundNs=preempted_lower_bound, cpuChanged=row["cpu0"] != row["cpu1"],
                              classification=classify(row, preempted_lower_bound) if timed and wall > LIMIT_NS else None))
     return dict(header, trace=str(path)), rows
+
+
+def nearest_rank(n, percentile):
+    return (n * percentile + 99) // 100
 
 
 def statistics(values):
@@ -109,7 +133,7 @@ def statistics(values):
     def percentile(p):
         if not n:
             return 0
-        rank = (n * p + 99) // 100
+        rank = nearest_rank(n, p)
         us = (ordered[rank - 1] + 999) // 1000
         if us > LINEAR_BUCKETS:
             us = LINEAR_BUCKETS << ((us - 1) // LINEAR_BUCKETS).bit_length()
@@ -156,6 +180,8 @@ def menu_name(row):
 
 
 def print_report(report):
+    if any(trace.get("schema") == 1 and "mode" in trace for trace in report["traces"]):
+        print(TRACE_TAIL_NOTE)
     for trace in report["traces"]:
         hz = trace["tscHz"]
         print(f"{trace['trace']} (PID {trace['pid']}, dropped={trace['dropped']}, "

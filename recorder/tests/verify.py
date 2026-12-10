@@ -764,6 +764,220 @@ def menu_trace_output(root):
     print("menu trace analyzer: percentiles, phases, substages, stage matching, and both output formats OK")
 
 
+def trace_report_output(root):
+    root.mkdir()
+    argv = [sys.executable, "-X", "utf8", REPO / "tools/trace_report.py"]
+    header = dict(type="header", schema=1, mode="recorder", runtime="1.6.1170.0", qpcHz=1000, tscHz=1_000_000_000,
+                  pid=123, startedUtc="2026-01-01T00:00:00Z", startedQpc=90, frameHook=dict(status="installed"),
+                  metrics=["poll", "cell", "death", "skill", "save", "writeRecord", "menu"])
+
+    def write(name, rows, **fields):
+        path = root / f"{name}.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in ({**header, **fields}, *rows)), encoding="utf-8")
+        return path
+
+    def frame(qpc, number):
+        return dict(type="frame", tid=1, qpc=qpc, frame=number)
+
+    def call(metric, qpc, ns, *, excluded=0, depth=0, tid=1, cycles=None):
+        return dict(type="call", metric=metric, tid=tid, qpc=qpc, durNs=ns, excludedNs=excluded,
+                    depth=depth, cycles=cycles, cpu0=0, cpu1=0)
+
+    def status(qpc, dropped=0, frames=0, *, written=0, pending=0):
+        return dict(type="status", qpc=qpc, dropSampleStartQpc=qpc - 1, dropped=dropped, droppedFrames=frames,
+                    written=written, pending=pending)
+
+    def summarize(path, *options):
+        return json.loads(command([*argv, path, *options, "--json"], quiet=True))
+
+    def compare(base, measured, *options):
+        return json.loads(command([*argv, "--compare", base, measured, *options, "--json"], quiet=True))
+
+    rows = [
+        frame(100, 1), call("skill", 116, 50_000, tid=2),
+        call("poll", 100, 100_000, excluded=40_000, cycles=50_000),
+        call("cell", 101, 60_000, depth=1, excluded=40_000),
+        call("death", 104, 10_000), call("skill", 99, 20_000, tid=2),
+        frame(116, 2), call("skill", 115, 20_000, tid=2), call("skill", 134, 20_000, tid=2),
+        frame(134, 3), call("skill", 135, 20_000, tid=2),
+        status(134, written=9), status(140, written=11, pending=1),
+    ]
+    recorder = write("recorder", rows)
+    baseline_rows = [frame(100, 1), frame(115, 2), frame(130, 3), status(140)]
+    baseline = write("baseline", baseline_rows, mode="framesOnly", metrics=[])
+    empty = write("empty", [])
+    one_frame_marker = write("one-marker", [frame(100, 1)])
+    rank = write("rank", [call("rank", 10, ns, cycles=ns) for ns in range(1, 101)])
+
+    report = summarize(recorder)
+    expected_frames = dict(n=2, meanNs=17_000_000, p50Ns=16_000_000, p99Ns=18_000_000, maxNs=18_000_000)
+    expected_totals = dict(n=2, p50Ns=50_000, p99Ns=90_000, maxNs=90_000)
+    if report["frames"] != expected_frames or report["recorderPerFrame"] != expected_totals or report["outsideCalls"] != 3:
+        raise ValueError(f"trace frame assignment or nested/excluded total mismatch: {report}")
+    poll = report["metrics"]["poll"]
+    if (poll["recorder"]["maxNs"], poll["excluded"]["maxNs"], poll["preempted"], poll["steady"]) != (60_000, 40_000, 1, None):
+        raise ValueError(f"trace metric split or preemption mismatch: {poll}")
+    death = report["metrics"]["death"]
+    if death["steady"] != death["recorder"] or death["preempted"] or death["noCycles"] != 1:
+        raise ValueError(f"trace steady figure should keep calls without preemption evidence: {death}")
+    if report["status"] != rows[-1] or report["metrics"]["save"]["recorder"] is not None:
+        raise ValueError(f"trace last status or unsampled metric mismatch: {report}")
+    report = summarize(rank)
+    if report["metrics"]["rank"]["recorder"] != dict(n=100, p50Ns=50, p99Ns=99, maxNs=100):
+        raise ValueError(f"trace percentile rank mismatch: {report}")
+    for path, reason in ((empty, "프레임 표식 없음"), (one_frame_marker, "프레임 표식 1개")):
+        output = command([*argv, path], quiet=True)
+        if not all(value in output for value in ("save n=0 판정 불가", "프레임 시간 판정 불가", reason, "writeRecord")):
+            raise ValueError(f"trace missing-sample verdict mismatch: {output}")
+
+    diff = compare(baseline, recorder)["comparison"]
+    if not math.isclose(diff["meanDifferencePct"], 100 * 2 / 15) or diff["p99DifferenceMs"] != 3:
+        raise ValueError(f"trace comparison mismatch: {diff}")
+    output = command([*argv, "--compare", baseline, empty], quiet=True)
+    if "비교 판정 불가 (recorder: 프레임 표식 없음)" not in output:
+        raise ValueError(f"trace missing comparison verdict mismatch: {output}")
+
+    gap = write("frame-gap", [
+        frame(100, 1), call("skill", 100, 600_000), frame(116, 2),
+        call("skill", 116, 600_000), call("skill", 132, 600_000), frame(148, 4),
+        call("save", 148, 500_000), call("writeRecord", 149, 200_000, depth=1),
+        frame(164, 5), status(170, dropped=1, frames=1),
+    ])
+    report = summarize(gap)
+    expected_frames = dict(n=2, meanNs=16_000_000, p50Ns=16_000_000, p99Ns=16_000_000, maxNs=16_000_000)
+    expected_totals = dict(n=2, p50Ns=500_000, p99Ns=600_000, maxNs=600_000)
+    if (report["frames"], report["recorderPerFrame"], report["skippedFrameIntervals"], report["skippedFrameCalls"],
+            report["outsideCalls"], report["callDrops"]) != (expected_frames, expected_totals, 1, 2, 0, 0):
+        raise ValueError(f"trace merged a frame gap or counted writeRecord twice: {report}")
+    if report["metrics"]["writeRecord"]["recorder"]["maxNs"] != 200_000:
+        raise ValueError(f"writeRecord metric missing: {report}")
+
+    lost = write("call-loss", [*rows, status(150, dropped=2, written=11)])
+    report = summarize(lost)
+    if report["callDrops"] != 2 or report["recorderPerFrame"] is not None or report["recorderFrameReason"] != "호출 유실 2":
+        raise ValueError(f"trace call loss did not invalidate per-frame costs: {report}")
+    for paths in ([lost], ["--compare", baseline, lost]):
+        output = command([*argv, *paths], quiet=True)
+        if "판정 불가(호출 유실 2)" not in output:
+            raise ValueError(f"trace call loss did not invalidate verdict: {output}")
+    if compare(baseline, lost)["comparison"] != dict(reason="호출 유실 2"):
+        raise ValueError("trace call loss still emitted numeric comparison")
+
+    windowed_loss = write("windowed-loss", [*rows[:-2], status(92), status(96, dropped=2), status(105, dropped=2),
+                                           status(110, dropped=3), status(140, dropped=3)])
+    for first, last, expected in ((100, 120, (1, "window")), (116, 134, (0, "window")),
+                                  (106, 134, (3, "file")), (116, 150, (None, None))):
+        report = summarize(windowed_loss, "--window", str(first), str(last))
+        if (report["callDrops"], report["callDropScope"]) != expected:
+            raise ValueError(f"trace call loss attribution mismatch for [{first}, {last}): {report}")
+        if bool(report["recorderPerFrame"]) != (expected[0] == 0):
+            raise ValueError(f"trace window loss verdict mismatch: {report}")
+
+    right_edge = write("right-edge-loss", [*rows[:-2], status(117), status(125, dropped=2)])
+    report = summarize(right_edge, "--window", "100", "120")
+    if (report["callDrops"], report["callDropScope"], report["recorderPerFrame"]) != (2, "file", None):
+        raise ValueError(f"trace right edge call loss attribution mismatch: {report}")
+    output = command([*argv, right_edge, "--window", "100", "120"], quiet=True)
+    if "호출 유실 2개 (파일 전체 기준)" not in output:
+        raise ValueError(f"trace file-wide loss omitted its scope: {output}")
+
+    no_status = write("no-status", rows[:-2])
+    uncovered = write("uncovered", rows[:-1])
+    old_status = status(150)
+    del old_status["dropSampleStartQpc"]
+    legacy = write("legacy-status", [*rows[:-2], old_status])
+    unknown = "유실 확인 불가: 구간 끝 뒤 상태 줄 없음"
+    for path in (uncovered, no_status, legacy):
+        report = summarize(path, "--window", "100", "134")
+        if (report["callDrops"], report["recorderPerFrame"], report["recorderFrameReason"]) != (None, None, unknown):
+            raise ValueError(f"trace lacks end-of-window loss evidence: {report}")
+        output = command([*argv, path, "--window", "100", "134"], quiet=True)
+        if not all(value in output for value in ("호출 유실 모름", f"프레임당 기록기 합계 판정 불가({unknown})")):
+            raise ValueError(f"trace unknown loss verdict mismatch: {output}")
+    if compare(baseline, no_status, "--recorder-window", "100", "134")["comparison"] != dict(reason=unknown):
+        raise ValueError("trace comparison used a recorder window without status rows")
+    base_no_status = write("baseline-no-status", baseline_rows[:-1], mode="framesOnly", metrics=[])
+    options = ["--base-window", "100", "130"]
+    output = command([*argv, "--compare", base_no_status, recorder, *options], quiet=True)
+    if f"프레임 시간 비교 판정 불가({unknown})" not in output:
+        raise ValueError(f"trace comparison used a baseline window without status rows: {output}")
+    if summarize(no_status)["recorderPerFrame"] is None or "meanDifferencePct" in compare(baseline, no_status)["comparison"]:
+        raise ValueError("trace whole-file summary or comparison mishandled missing status rows")
+
+    reversed_status = write("reversed-status", [*rows[:-2], status(150, dropped=2), status(130)])
+    report = summarize(reversed_status, "--window", "100", "134")
+    if (report["callDrops"], report["recorderPerFrame"], report["recorderFrameReason"]) != (
+            None, None, "유실 확인 불가: 상태 줄 QPC 역순"):
+        raise ValueError(f"trace used reversed status rows: {report}")
+    if summarize(reversed_status)["callDrops"] is not None:
+        raise ValueError("trace whole-file loss accepted reversed status rows")
+
+    report = summarize(recorder, "--window", "100", "116")
+    if (report["window"], report["windowSeconds"], report["markerCount"], report["frames"]["n"],
+            report["frames"]["maxNs"], report["metrics"]["skill"]["n"], report["recorderPerFrame"]["maxNs"]) != (
+            [100, 116], 0.016, 1, 1, 16_000_000, 1, 90_000):
+        raise ValueError(f"trace window start/end boundary mismatch: {report}")
+    edge_frame = write("edge-frame", [
+        frame(100, 1), call("poll", 105, 400_000), call("poll", 112, 800_000), frame(116, 2), status(121),
+    ])
+    report = summarize(edge_frame, "--window", "100", "110")
+    if (report["frames"], report["recorderPerFrame"], report["metrics"]["poll"]["n"]) != (None, None, 1):
+        raise ValueError(f"trace counted a frame crossing the window end: {report}")
+    report = summarize(edge_frame, "--window", "100", "120")
+    if (report["frames"]["n"], report["recorderPerFrame"]["maxNs"], report["callDrops"]) != (1, 1_200_000, 0):
+        raise ValueError(f"trace did not sum all calls of a complete frame: {report}")
+
+    edge_gap = write("edge-gap", [
+        frame(100, 1), call("poll", 105, 100_000), call("poll", 120, 100_000), frame(132, 3), status(149),
+    ])
+    report = summarize(edge_gap, "--window", "110", "148")
+    if (report["skippedFrameIntervals"], report["skippedFrameCalls"], report["outsideCalls"],
+            report["metrics"]["poll"]["n"]) != (1, 2, 0, 1):
+        raise ValueError(f"trace missed a frame gap crossing the window start: {report}")
+
+    window_args = ["--base-window", "100", "115", "--recorder-window", "116", "134"]
+    report = compare(baseline, recorder, *window_args)
+    if (report["baseline"]["windowSeconds"], report["recorder"]["windowSeconds"],
+            report["baseline"]["frames"]["n"], report["recorder"]["frames"]["n"],
+            report["comparison"]["p99DifferenceMs"]) != (0.015, 0.018, 1, 1, 3):
+        raise ValueError(f"trace comparison window mismatch: {report}")
+    output = command([*argv, "--compare", baseline, recorder, *window_args], quiet=True)
+    if not all(value in output for value in ("0.015000초, 프레임 1개", "0.018000초, 프레임 1개")):
+        raise ValueError(f"trace comparison omitted window lengths or frame counts: {output}")
+
+    other_runtime = write("other-runtime", rows, runtime="1.5.97.0")
+    no_hook = write("no-hook", baseline_rows, mode="framesOnly", metrics=[], frameHook=dict(status="occupied"))
+    if not compare(baseline, other_runtime)["comparison"]["reason"].startswith("런타임 불일치"):
+        raise ValueError("trace comparison used different runtimes")
+    if compare(no_hook, recorder)["comparison"] != dict(reason="framesOnly: frameHook=occupied"):
+        raise ValueError("trace comparison used a frame hook that was not installed")
+    output = command([*argv, recorder], quiet=True)
+    if not all(value in output for value in ("구간 미지정", "유실 확인은 마지막 상태 줄까지")):
+        raise ValueError("trace whole-file report omitted the unspecified window label")
+
+    zero = summarize(write("zero-duration", [call("zero", 100, 0, cycles=0)]))["metrics"]["zero"]
+    if zero["preempted"] or zero["steady"] != zero["recorder"] or zero["noCycles"] != 0:
+        raise ValueError(f"trace misclassified zero-duration call: {zero}")
+
+    menu = dict(call("menu", 111, 45_000, cycles=15_000), seq=1, t=11, menu="MapMenu", opening=True,
+                timed=True, wallNs=40_000, outerNs=45_000, woke=False, contended=False, emitted=True,
+                lookupNs=4000, observeNs=0, stateNs=0, placeNs=0, emitNs=30_000, baselineNs=0)
+    with_menu = write("with-menu", [*rows, status(150, dropped=2), menu])
+    with with_menu.open("ab") as stream:
+        stream.write('{"type":"call","menu":"한'.encode("utf-8")[:-1])
+    with_menu_report = summarize(with_menu)
+    if not with_menu_report["truncatedTail"] or with_menu_report["metrics"]["menu"]["n"] != 1:
+        raise ValueError(f"trace analyzer did not preserve complete rows before the truncated tail: {with_menu_report}")
+    menu_report = json.loads(command([sys.executable, "-X", "utf8", REPO / "tools/menu_trace.py", with_menu, "--json"], quiet=True))
+    if (menu_report["overall"]["n"], menu_report["overall"]["p99us"], menu_report["traces"][0]["dropped"],
+        menu_report["slowest"][0]["classification"]) != (1, 40, 2, "preempted"):
+        raise ValueError(f"unified trace menu detail mismatch: {menu_report}")
+    if not menu_report["traces"][0]["truncatedTail"]:
+        raise ValueError("menu trace analyzer did not report the truncated tail")
+    print("trace analyzer: frame gaps, call loss, QPC windows, nested writeRecord, excluded costs, p99 rank, "
+          "comparison gates, zero duration/noCycles, and truncated tails OK")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core", type=Path)
@@ -801,6 +1015,7 @@ def main():
     stage12a_report(output / "stage12a")
     stage12a_autotest(output / "stage12a")
     menu_trace_output(output / "menu-trace")
+    trace_report_output(output / "trace-report")
     target = output.resolve(strict=True)
     if target.parent != base:
         raise ValueError(f"test artifact directory escaped {base}")

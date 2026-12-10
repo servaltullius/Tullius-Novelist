@@ -29,7 +29,7 @@
 
 1. `git submodule update --init`으로 CommonLibSSE-NG를 받습니다.
 2. Visual Studio 2022와 vcpkg(`VCPKG_ROOT`)가 필요합니다.
-3. **1단계 기록기**: PowerShell에서 `.\build-recorder.bat`을 실행하면 코어·재생·강제종료·검사기 시험(`recorder/tests/verify.py`)과 계측기 시험을 먼저 돌리고, 모두 통과하면 MO2 설치용 zip(기록기 `TulliusNovelist-<판>.zip`, 시험 모드 `TulliusNovelistTest-<판>.zip`)을 만듭니다. 게임 안 자동 시험은 `tools/autotest.ps1`로 돌립니다([docs/autotest-plan.md](docs/autotest-plan.md)). `menu` 싱크를 호출마다 재는 측정판은 CMake 옵션 `-DTN_MENU_TRACE=ON`을 준 별도 빌드 폴더에서 `TulliusNovelist` 대상만 만들고(이 구성에는 `package_recorder`가 없습니다), 결과는 `tools/menu_trace.py`로 봅니다([docs/stage1-2-plan.md](docs/stage1-2-plan.md) 9.6절). 같은 측정판은 엔진의 저널 문장 호출 시간도 `TulliusNovelist-questtrace.log`에 남깁니다(9.7절).
+3. **1단계 기록기**: PowerShell에서 `.\build-recorder.bat`을 실행하면 코어·재생·강제종료·검사기 시험(`recorder/tests/verify.py`)과 계측기 시험을 먼저 돌리고, 모두 통과하면 MO2 설치용 zip(기록기 `TulliusNovelist-<판>.zip`, 시험 모드 `TulliusNovelistTest-<판>.zip`)을 만듭니다. 게임 안 자동 시험은 `tools/autotest.ps1`로 돌립니다([docs/autotest-plan.md](docs/autotest-plan.md)). 측정판은 별도 빌드 폴더에서 CMake 옵션 `-DTN_MENU_TRACE=ON`을 주고 `TulliusNovelist` 대상을 빌드합니다. 모든 측정 지점의 호출별 시간과 프레임 표식을 남기며(`Enabled=0`이면 프레임 표식만), 결과는 `tools/trace_report.py`로 봅니다. 저널 문장 진단 로그 `TulliusNovelist-questtrace.log`는 `-DTN_QUEST_TRACE=ON`에서만 남깁니다. 두 옵션 중 하나라도 켠 구성에서는 `package_recorder` 대상이 없으며 기록기 zip을 만들지 않습니다.
 4. **0단계 계측기(동결, 0.0.13)**: `build-probe.bat`으로 빌드합니다. 빌드 폴더와 zip 위치는 `CMakePresets.json`의 `TN_BUILD_ROOT`와 `binaryDir`에 적힌 경로이니 자기 환경에 맞게 바꿉니다.
 
 ## English (short)

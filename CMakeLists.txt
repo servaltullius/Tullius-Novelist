@@ -100,7 +100,8 @@ target_link_libraries(recorder_core_test PRIVATE recorder_core)
 target_compile_definitions(recorder_core_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(recorder_core_test PRIVATE /utf-8 /W4 /permissive-)
 
-option(TN_MENU_TRACE "Collect per-call menu sink timings" OFF)
+option(TN_MENU_TRACE "Collect recorder call timings and frame markers" OFF)
+option(TN_QUEST_TRACE "Collect extra quest journal lookup diagnostics" OFF)
 set(TN_RECORDER_VERSION "0.2.0")
 add_commonlibsse_plugin(TulliusNovelist
     NAME "TulliusNovelist"
@@ -121,10 +122,14 @@ target_compile_definitions(TulliusNovelist PRIVATE NOMINMAX TN_RECORDER_VERSION=
 target_compile_options(TulliusNovelist PRIVATE /utf-8 /W4 /permissive-)
 if(TN_MENU_TRACE)
     target_compile_definitions(recorder_core PUBLIC TN_MENU_TRACE=1)
+    target_sources(recorder_core PRIVATE recorder/core/Trace.cpp)
     target_sources(TulliusNovelist PRIVATE recorder/src/MenuTrace.cpp)
 endif()
+if(TN_QUEST_TRACE)
+    target_compile_definitions(TulliusNovelist PRIVATE TN_QUEST_TRACE=1)
+endif()
 
-if(NOT TN_MENU_TRACE)
+if(NOT TN_MENU_TRACE AND NOT TN_QUEST_TRACE)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(NOT Python3_EXECUTABLE)
         set(Python3_EXECUTABLE python)

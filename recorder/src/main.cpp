@@ -202,13 +202,22 @@ namespace recorder::plugin
 
 		void OnSave(SKSE::SerializationInterface* a_serialization) noexcept
 		{
+#if TN_MENU_TRACE
+			TraceCall trace(Metric::save);
+#endif
 			const auto started = Clock::now();
 			try {
 				if (auto* recorder = ActiveRecorder(); recorder && a_serialization) {
 					bool writeFailed = false;
 					recorder->Save([&](const Record& a_data) {
-						const auto written = a_serialization->WriteRecord(kRecordType, kRecordVersion, a_data.data(),
-							static_cast<std::uint32_t>(a_data.size()));
+						bool written;
+						{
+#if TN_MENU_TRACE
+							TraceCall writeRecordTrace(Metric::writeRecord);
+#endif
+							written = a_serialization->WriteRecord(kRecordType, kRecordVersion, a_data.data(),
+								static_cast<std::uint32_t>(a_data.size()));
+						}
 						writeFailed = !written;
 						return written;
 					}, started);
@@ -225,6 +234,9 @@ namespace recorder::plugin
 
 		void OnLoad(SKSE::SerializationInterface* a_serialization) noexcept
 		{
+#if TN_MENU_TRACE
+			TraceCall trace("load");
+#endif
 			try {
 				auto* recorder = ActiveRecorder();
 				if (!recorder || !a_serialization) {
@@ -255,6 +267,9 @@ namespace recorder::plugin
 
 		void OnRevert(SKSE::SerializationInterface*) noexcept
 		{
+#if TN_MENU_TRACE
+			TraceCall trace("revert");
+#endif
 			try {
 				if (auto* recorder = ActiveRecorder()) {
 					recorder->Revert();
@@ -344,6 +359,9 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 			Log(log, "Ignoring StorePath that is not valid UTF-8");
 		}
 		if (!settings.enabled) {
+#if TN_MENU_TRACE
+			StartTrace(log, Log, false);
+#endif
 			return true;
 		}
 
@@ -378,7 +396,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		recorder.release();
 		worker.detach();
 #if TN_MENU_TRACE
-		StartMenuTrace(traceLog, Log);
+		StartTrace(traceLog, Log, true);
 #endif
 		return true;
 	} catch (...) {

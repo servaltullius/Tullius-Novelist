@@ -31,16 +31,17 @@ namespace recorder::plugin
 			{
 #if TN_MENU_TRACE
 				if constexpr (std::is_same_v<E, RE::MenuOpenCloseEvent>) {
-					MenuTraceCall trace;
+					TraceCall trace(M);
+					auto* sample = trace.Menu();
 					if (auto* recorder = ActiveRecorder(); recorder && a_event) {
-						Timing time(*recorder, M, trace.Wall());
+						Timing time(*recorder, M, sample ? &sample->wall : nullptr);
 						try {
-							Handler(*recorder, *a_event, trace.Sample());
+							Handler(*recorder, *a_event, sample);
 						} catch (...) {
 							CallbackError();
 						}
-					} else if (a_event && trace.Sample()) {
-						TraceInactiveMenu(*trace.Sample(), *a_event);
+					} else if (a_event && sample) {
+						TraceInactiveMenu(*sample, *a_event);
 					}
 				} else
 #endif

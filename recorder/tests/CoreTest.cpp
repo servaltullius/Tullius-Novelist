@@ -1,5 +1,8 @@
 #include "External.h"
 #include "Recorder.h"
+#if TN_MENU_TRACE
+#include "Trace.h"
+#endif
 #include "../src/FormKey.h"
 #include "../src/PollState.h"
 
@@ -92,6 +95,164 @@ namespace
 	}
 
 #if TN_MENU_TRACE
+	void TraceBufferRecording()
+	{
+		trace::Buffer<int, 2> buffer;
+		auto* first = buffer.Reserve();
+		Require(first != nullptr, "first trace reservation failed");
+		first->row = 1;
+		std::jthread producer([&] {
+			if (auto* second = buffer.Reserve()) {
+				second->row = 2;
+				second->Complete();
+			}
+		});
+		producer.join();
+
+		int persisted[2]{};
+		const auto visit = [&](int a_row, std::uint64_t a_position) {
+			persisted[a_position] = a_row;
+			return true;
+		};
+		const auto* second = buffer.Ready(1);
+		Require(buffer.Reserved() == 2 && second && *second == 2 &&
+			buffer.VisitReadyPrefix(0, buffer.Reserved(), visit) == 0 && persisted[1] == 0,
+			"writer must wait at the incomplete first slot while a later slot is ready");
+		Require(!buffer.Reserve() && !buffer.Reserve() && buffer.Dropped() == 2,
+			"overflow did not count both dropped reservations");
+
+		first->Complete();
+		const auto written = buffer.VisitReadyPrefix(0, buffer.Reserved(), visit);
+		Require(written == 2 && persisted[0] == 1 && persisted[1] == 2,
+			"overflow overwrote unread samples or writer changed reservation order");
+		Require(!buffer.Reserve() && buffer.Dropped() == 3,
+			"reading an uncommitted prefix freed a reservation");
+		buffer.ReleaseThrough(written);
+
+		auto* reused = buffer.Reserve();
+		Require(reused == first && buffer.Dropped() == 3 && !buffer.Ready(2),
+			"the written slot was not reusable or still appeared complete");
+		reused->row = 3;
+		reused->Complete();
+		Require(*buffer.Ready(2) == 3 && buffer.Reserved() == 3, "wrapped slot lost its sample");
+		std::cout << "trace buffer: ordered 1,2,3 with 3 drops and no unfinished or overwritten samples\n";
+	}
+
+	thread_local std::int64_t g_testQpc{};
+	std::int64_t TestQpc() noexcept { return g_testQpc; }
+
+	void TraceNesting()
+	{
+		using Excluded = trace::Excluded<TestQpc>;
+		trace::Nesting poll(true);
+		Require(poll.Depth() == 0, "outer trace depth");
+		std::uint32_t otherThreadDepth = 1;
+		std::jthread other([&] {
+			trace::Nesting call(true);
+			otherThreadDepth = call.Depth();
+		});
+		other.join();
+		Require(otherThreadDepth == 0, "trace depth leaked across threads");
+
+		{
+			trace::Nesting cell(true);
+			Require(cell.Depth() == 1, "child trace depth");
+			g_testQpc = 100;
+			{
+				Excluded original;
+				trace::Nesting death(true);
+				Require(death.Depth() == 0, "callback in original function did not become a root");
+				g_testQpc = 110;
+				{
+					Excluded nestedOriginal;
+					trace::Nesting callback(true);
+					Require(callback.Depth() == 0, "callback in nested original function was not a root");
+					g_testQpc = 120;
+				}
+				Require(death.ExcludedQpc() == 10, "nested original time was not charged to its own callback");
+				g_testQpc = 140;
+			}
+			trace::Nesting after(true);
+			Require(after.Depth() == 2 && cell.ExcludedQpc() == 40,
+				"original scope did not restore nesting or exclude its full interval exactly once");
+		}
+		Require(poll.ExcludedQpc() == 40, "excluded child time was not subtracted from the enclosing root");
+		std::cout << "trace nesting: thread-local depths 0,1,0,0,2 and exclusions 10/40 QPC ticks\n";
+	}
+
+	void TracePathCost(const std::filesystem::path& a_root)
+	{
+		constexpr std::uint64_t iterations = 100000;
+		LARGE_INTEGER hz{};
+		Require(QueryPerformanceFrequency(&hz) != FALSE, "QPC frequency missing");
+		auto capture = std::make_unique<TraceCapture>(hz.QuadPart);
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		const auto withoutTrace = Clock::now();
+		for (std::uint64_t i = 0; i < iterations; ++i) {
+			const auto started = Clock::now();
+			recorder.Measure(Metric::poll, Clock::now() - started);
+		}
+		const auto baseline = Clock::now() - withoutTrace;
+		SetTraceCalls(capture.get());
+		const auto withTrace = Clock::now();
+		for (std::uint64_t i = 0; i < iterations; ++i) {
+			TraceCall call(Metric::poll);
+			const auto started = Clock::now();
+			recorder.Measure(Metric::poll, Clock::now() - started);
+		}
+		const auto traced = Clock::now() - withTrace;
+		SetTraceCalls(nullptr);
+		Require(capture->rows.Reserved() == iterations && capture->rows.Dropped() == 0 &&
+			capture->rows.Ready(iterations - 1) && capture->rows.Ready(iterations - 1)->metric == "poll",
+			"trace benchmark did not record its calls");
+		const auto baselineNs = std::chrono::duration<double, std::nano>(baseline).count() / iterations;
+		const auto tracedNs = std::chrono::duration<double, std::nano>(traced).count() / iterations;
+		std::cout << std::format("trace cost ({} poll calls): baseline {:.1f} ns, traced {:.1f} ns, delta {:.1f} ns; "
+			"buffer {} bytes\n", iterations, baselineNs, tracedNs, tracedNs - baselineNs, sizeof(TraceCapture));
+
+		for (auto i = iterations; i < kTraceCapacity; ++i) {
+			TraceFrame(*capture);
+		}
+		const auto* lastFrame = capture->rows.Ready(kTraceCapacity - 1);
+		Require(lastFrame && lastFrame->frame == kTraceCapacity - iterations, "frame count before overflow");
+		TraceFrame(*capture);  // Full buffer: the next frame number still advances.
+		Require(capture->droppedFrames.load() == 1 && capture->rows.Dropped() == 0,
+			"frame overflow affected the call drop count");
+		capture->rows.ReleaseThrough(3);
+		TraceFrame(*capture);
+		const auto* nextFrame = capture->rows.Ready(kTraceCapacity);
+		Require(nextFrame && nextFrame->frame == lastFrame->frame + 2, "frame overflow did not leave a number gap");
+		SetTraceCalls(capture.get());
+		{
+			TraceCall save(Metric::save);
+			TraceCall writeRecord(Metric::writeRecord);
+		}
+		SetTraceCalls(nullptr);
+		const auto* save = capture->rows.Ready(kTraceCapacity + 1);
+		const auto* writeRecord = capture->rows.Ready(kTraceCapacity + 2);
+		Require(save && save->metric == "save" && save->depth == 0 &&
+			writeRecord && writeRecord->metric == "writeRecord" && writeRecord->depth == 1,
+			"writeRecord trace is not nested under save");
+		std::cout << "trace capture: frame overflow left a number gap; save/writeRecord depths 0/1\n";
+
+		// An empty traced call shows how much of the trace's own work lands inside durNs.
+		auto empty = std::make_unique<TraceCapture>(hz.QuadPart);
+		SetTraceCalls(empty.get());
+		for (std::uint64_t i = 0; i < iterations; ++i) {
+			TraceCall call(Metric::poll);
+		}
+		SetTraceCalls(nullptr);
+		std::vector<std::int64_t> floors;
+		floors.reserve(iterations);
+		for (std::uint64_t i = 0; i < iterations; ++i) {
+			floors.push_back(empty->rows.Ready(i)->durNs);
+		}
+		std::ranges::sort(floors);
+		Require(floors[iterations / 2] < 200, "an empty traced call keeps more than 200 ns inside durNs");
+		std::cout << std::format("trace floor (empty call durNs): p50 {} ns, p99 {} ns\n",
+			floors[iterations / 2], floors[iterations * 99 / 100]);
+	}
+
 	void MenuTraceRecording(const std::filesystem::path& a_root)
 	{
 		Recorder recorder({ .root = a_root, .runtime = "test" });
@@ -1231,6 +1392,9 @@ int wmain(int argc, wchar_t* argv[])
 		EquipScheduleState();
 #if TN_MENU_TRACE
 		MenuTraceRecording(root / "menu-trace");
+		TraceBufferRecording();
+		TraceNesting();
+		TracePathCost(root / "trace-cost");
 #endif
 		return 0;
 	} catch (const std::exception& error) {
