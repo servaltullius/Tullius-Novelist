@@ -1,0 +1,22 @@
+# tn-trace 1, probe 0.0.13
+119721.967	T1	menu	main	open
+119741.713	T1	menu	loading	close
+127630.460	T1	preload	S1.ess
+127718.808	T1	menu	main	close
+127724.051	T1	menu	loading	open
+127841.909	T1	revert
+142719.160	T1	csload	U1
+142830.022	T1	postload	ok
+142830.028	T1	start	load
+142836.577	T1	menu	loading	close
+221580.277	T1	menu	loading	open
+221764.753	T1	revert
+224300.676	T1	menu	main	open
+224301.336	T1	menu	loading	close
+226719.071	T1	newgame
+226719.073	T1	start	newGame
+227283.205	T1	menu	main	close
+227284.970	T1	menu	loading	open
+229902.574	T1	menu	loading	close
+250254.188	T1	savegame	S2
+250431.896	T1	cssave	U2	-	ok

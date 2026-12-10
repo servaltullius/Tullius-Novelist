@@ -1,0 +1,97 @@
+# tn-trace 1, probe 0.0.1
+128922.783	T1	menu	main	open
+128953.906	T1	menu	loading	close
+236757.775	T1	preload	S1.ess
+236845.779	T1	menu	main	close
+236852.155	T1	menu	loading	open
+236956.753	T1	revert
+274150.715	T1	csload	-
+274311.866	T1	postload	ok
+274329.529	T1	menu	loading	close
+365372.250	T1	savegame	S2
+365808.063	T1	cssave	U1	-	ok
+377348.786	T1	savegame	S3
+377785.600	T1	cssave	U2	U1	ok
+388334.022	T1	menu	loading	open
+393567.459	T1	menu	loading	close
+403845.577	T1	menu	loading	open
+411395.381	T1	menu	loading	close
+437577.122	T1	savegame	S4
+437975.362	T1	cssave	U3	U2	ok
+487449.582	T1	savegame	S5
+487864.301	T1	cssave	U4	U3	ok
+487904.599	T1	delete	S2
+532730.589	T1	menu	loading	open
+532929.642	T1	revert
+535549.872	T1	menu	main	open
+535550.504	T1	menu	loading	close
+543231.035	T1	preload	S5.ess
+543311.997	T1	menu	main	close
+543318.990	T1	menu	loading	open
+543408.433	T1	revert
+570493.034	T1	csload	U4
+570615.737	T1	postload	ok
+570639.320	T1	menu	loading	close
+615288.726	T1	savegame	S6
+615612.098	T1	cssave	U5	U4	ok
+640306.855	T1	savegame	S7
+640617.085	T1	cssave	U6	U5	ok
+649358.086	T1	menu	loading	open
+653710.165	T1	menu	loading	close
+667685.144	T1	savegame	S8
+668006.439	T1	cssave	U7	U6	ok
+692871.135	T1	preload	S6.ess
+692950.143	T1	menu	loading	open
+693095.662	T1	revert
+700800.789	T1	csload	U5
+700909.324	T1	postload	ok
+700922.886	T1	menu	loading	close
+717908.855	T1	savegame	S9
+718184.162	T1	cssave	U8	U5	ok
+767364.048	T1	preload	S8.ess
+767444.864	T1	menu	loading	open
+767582.789	T1	revert
+772719.085	T1	csload	U7
+772803.632	T1	postload	ok
+772821.686	T1	menu	loading	close
+800298.440	T1	preload	S8.ess
+800385.475	T1	menu	loading	open
+800526.820	T1	revert
+802923.774	T1	csload	U7
+803008.652	T1	postload	ok
+803014.347	T1	menu	loading	close
+819177.074	T1	menu	loading	open
+819313.228	T1	revert
+822544.651	T1	menu	main	open
+822545.394	T1	menu	loading	close
+829127.235	T1	preload	S8.ess
+829210.274	T1	menu	main	close
+829216.962	T1	menu	loading	open
+829310.150	T1	revert
+835412.325	T1	csload	U7
+835498.113	T1	postload	ok
+835502.213	T1	menu	loading	close
+865229.367	T1	menu	loading	open
+865360.895	T1	revert
+867692.326	T1	menu	main	open
+867692.980	T1	menu	loading	close
+883530.385	T1	preload	S8.ess
+883611.959	T1	menu	main	close
+883620.029	T1	menu	loading	open
+883716.100	T1	revert
+889122.885	T1	csload	U7
+889212.109	T1	postload	ok
+889216.926	T1	menu	loading	close
+911880.892	T1	menu	loading	open
+912029.660	T1	revert
+914355.781	T1	menu	main	open
+914356.306	T1	menu	loading	close
+923312.013	T1	menu	main	close
+923320.407	T1	menu	loading	open
+948313.483	T1	menu	loading	close
+962857.792	T1	preload	S8.ess
+962935.195	T1	menu	loading	open
+963059.382	T1	revert
+968927.301	T1	csload	U7
+969012.564	T1	postload	ok
+969036.339	T1	menu	loading	close

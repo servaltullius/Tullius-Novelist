@@ -1,0 +1,109 @@
+# Recorder events
+
+The `d` object holds observations from the game at the time of the event.
+Form fields hold `{"key":"…","name":"…"}`. Names are display names. A missing
+form is omitted. An event pointer that fails the form check is written as
+an address string in the corresponding `…Raw` field when the event meets
+its recording filter. Unresolved numeric form IDs appear as numbers in
+`…Id` fields. `spell.learned` instead writes a null `spell` with an `unknown`
+reason. A field named `worldspaceId` holds the discovery event's
+worldspace string.
+
+Static keys use the defining plugin and its local hexadecimal form ID.
+Plugin filenames use the lossless percent encoding in `probe/src/Text.h`.
+Dynamic forms use `dyn:<formID>`. Other forms without a defining plugin use
+`id:<formID>`. Actor keys use `ref=<ref key>;base=<base key>` when a base
+exists. The player key is `player`.
+
+| `t` | Class | Fields in `d` |
+| --- | --- | --- |
+| `baseline` | critical | `name`, `race`, `sex` (engine enum), `level`, `location`, `cell`, `worldspace`, `interior`. The first observation requires player 3D. A new game also records the finalized character after `RaceSex Menu` closes. A baseline dropped by the queue is retried on the next poll. |
+| `quest.completed` | critical | `completedQuests`, an array of up to 100 quest form objects. A load without a readable recorder co-save submits the list once, after its first accepted baseline. Dropped batches appear in gaps. |
+| `quest.state` | critical | `quest`, `instance`, `source`. `startStop` has `started` and `failed`. `status` has the engine `status` enum (0 completed, 1 started, 2 reset). |
+| `quest.stage` | critical | `quest`, `instance`, `stage`, `item` (stage item index). |
+| `quest.journal` | critical | `quest`, `instance`, `stage`, `item`, and resolved journal `text`. The outer `ref` points to `quest.stage`. The journal stage and item must match both before and after the engine text lookup. |
+| `quest.objective` | critical | `quest`, `instance`, `index`, original display `text`, `old` and `new` objective state enums. |
+| `quest.instance` | critical | `quest`, `instance`, `aliases` (`aliasId`, `aliasName`, `name`) and `globals` (`key`, `editorId`, `value`). The outer `ref` points to a `quest.objective` whose text contains a substitution marker. |
+| `location` | critical | `old`, `new` location, `cell`, `worldspace`. |
+| `discovered` | critical | The event's `worldspaceId` and marker `name`. When the name is unavailable, `mapMarkerDataRaw` holds the event's raw pointer value alongside `worldspaceId`. |
+| `cleared` | critical | `location`, `cell`, `worldspace`, `interior`, `source: "currentLocation"`, `confidence: "inferred"`. |
+| `cell` | critical | `cell`, `interior`, `worldspace`, current player `location`. The poll compares the player location to the last accepted observation and records interior cell entry, interior–exterior transitions and worldspace changes. |
+| `fastTravel` | critical | Travel `hours`, or null for a nonfinite engine value. A matching map departure adds `from` with the origin's `location`, `cell`, and `worldspace` where available. The map menu keeps only their form IDs; the travel event looks them up again by type, so a field is omitted if its form is no longer in the form map, and names are read at travel time. On AE 1.6.1170 the arrival `location` row precedes `fastTravel`, and the arrival `cell` row follows the loading screen closing. |
+| `death` | critical or normal | `dying`, `killer`, `unique`, `playerSide`. A killer can be a reference such as a trap. Only actors contribute to `playerSide`. Death is critical when `unique` or `playerSide` is true. |
+| `bleedout` | critical | `actor` (player or teammate). |
+| `level` | critical | `level` (new level). |
+| `soul` | critical | `souls` (value from the event). |
+| `book` | critical | `book`, `skillBook`. |
+| `skill` | low | `skill` (actor value enum), `value` (player's base value). |
+| `spell.learned` | critical | `spell`, `source`, and on AE `confidence`. The engine sends the event from `Actor::AddSpell` when it adds, or fails to add, a spell of type 0 or 9 to the player; another plugin can also send it directly. It is not necessarily a first-time learn. On SE (`source` `event`) `spell` is the event's spell. AE builds send an unwritten stack slot, so there (`source` `addedSpells`, `confidence` `inferred`) `spell` is the last entry of the player's added spells, which `AddSpell` appends just before sending. That entry is the previous spell if the append failed or the event came from elsewhere, can be a later spell if another event sink adds one while handling this event, and can be stale while another thread changes the array. Without a spell, `spell` is null and `unknown` is `noPlayer`, `empty`, `unreadable` (the last entry could not be copied), `null`, `notSpell` (not a live spell form: unreadable, unregistered or another form type), or `type` with `spellType`. |
+| `combat` | normal | `actor`, `target`, `state` (0 none, 1 combat, 2 searching). |
+| `item` | normal | `item`, signed `count`, `from`, `to`. Either end can be the player. |
+| `craft` | normal | `item`, raw type flags `f08`, `f09`, `f0a`, occupied `furniture` reference. |
+| `party` | normal | `current` and `loadedFormer` arrays, emitted when the sampled membership changes. Teammates enter the list when observed in location, combat, death, bleedout, equip or player inventory transfer events. Their form IDs remain eligible for polling within the run. |
+| `rest` | normal | `mode` (`sleep` or `wait`), `interrupted`. The `Sleep/Wait Menu` opening supplies the start observation. |
+| `menu` | low | Engine menu `name`, `opening`. Covers map, loading, dialogue, barter, container, crafting, lockpicking, sleep/wait, console and gift menus. |
+| `world.time` | normal | `year`, `month` (zero-based), `day`, `hour`, `timescale`, `baseline`, and `deltaHours` after the first sample. Emitted at whole-hour changes and clock jumps. |
+| `weather` | normal | `weather` and optional `previous` form keys, `editorId`, comma-separated `kinds`, `skyMode`, and `baseline`. The first sample and changes in the weather form are recorded. `skyMode` is the mode when the weather row was recorded. `weather` is null when the current form is missing. `previous` is null when the prior sample had no weather form. |
+| `equip.snapshot` | normal | `actor`, `rightHand`, `leftHand`, `power`, `worn`, and `baseline`. A worn item has `key`, `name`, `type`, and may include `shown`, `health`, `slots`, `hand`, and `playable`. `worn` combines instances of the same base form into one item. It uses the first display name found for `shown` and the last health value found for `health`. Gear is sampled for the player and observed loaded teammates, then again after an equip burst settles for 1.5 seconds, with a 5-second cap on the scheduled time. An unavailable teammate is rescheduled when it becomes available again within the run. Book events are filtered out. |
+| `player.state` | low or normal | `what`, boolean `value`, and `baseline`. Sampled every 500 ms and written initially and on change. `killMove` and `godMode` are normal. `sneaking`, `mounted`, and `swimming` are low. |
+| `external` | critical | The validated UTF-8 JSON object from the SKSE ModEvent below. |
+
+Send `TulliusNovelist_Event` with `numArg=1.0` and a UTF-8 JSON object of up
+to 4,096 bytes in `strArg`. The engine interns the ModEvent name and `strArg`
+in its case-insensitive string pool. The name matches regardless of case.
+Payloads that differ only in case can share the spelling interned first, so
+each `occurrenceId` must be unique even when compared case-insensitively.
+
+Keys must be unique within each object. Objects and arrays can nest to a
+maximum depth of 32, counting the outer object as depth 1. Numbers that
+convert to positive or negative infinity as doubles are rejected as `badJson`.
+Underflow to zero is allowed. Raw U+2028 and U+2029 in strings are stored as
+`\u2028` and `\u2029`.
+The required fields are `v` (a JSON number equal to 1, such as `1`, `1.0`, or
+`1e0`), `kind` (`intimate`, `defeat`, or `custom`),
+`occurrenceId` (nonempty string), `rating` (`general` or `adult`), `certainty`
+(`fact` or `estimate`), and `source` (nonempty string). Optional `text` is a
+string of up to 200 Unicode code points. `health.json` reports the
+`externalRejected` counters `oversize`, `badJson`, `badVersion`, and
+`badSchema`. For quest supplements it reports journal stage or item mismatches,
+including an instance that disappears during lookup (`journalMismatch`),
+matched entries with empty or unreadable engine text (`journalEmpty`), missing quests or
+instances (`questTextMissing`), and rejected task submissions (`journalDropped`).
+The 64-task cap spans all epochs. A journal instance that disappears during
+the engine lookup counts as both `journalMismatch` and `questTextMissing`.
+A stage with no journal entry, such as a quest completion stage, can also
+count as `journalMismatch` when the engine retains the previous journal stage.
+
+The queue accepts `critical` up to 100% of configured bytes, `normal` up to
+70%, `low` up to 50%, and `detail` up to 30%. `DetailPerSec` sets the number
+of detail events admitted in the preceding second. It defaults to 200, accepts
+0 for unlimited, and applies a minimum of 20 to positive values. A gap's
+`reason` is `queue`, `budget`, or `oversize`. Queue limits take precedence
+over the detail budget. Consecutive drops with the same reason share a gap
+until the next accepted event, save cutoff, or run end. Earlier records
+without a reason are interpreted as `queue`. When the reason changes, the
+recorder queues the current gap if it fits within the byte limit. Otherwise
+it keeps accumulating drops in the current gap and sets its reason to `queue`.
+
+Timing values in `health.json` are process-wide microseconds. Percentiles
+use 1 µs buckets through 1024 µs, followed by doubling upper bounds. Counts
+and queue high-water mark are cumulative. `poll` times the periodic task.
+`save` and `writeRecord` time the recorder save callback and its SKSE write
+call. Each successful `save` row also carries `saveUs` and `writeUs` in
+microseconds. `saveUs` is sampled just before the recorder enqueues the save
+row, while the callback is still running. It includes the wait to reacquire
+the recorder mutex after the write. These fields are optional when reading
+older stores.
+
+An outer `ref` points to an earlier event's `seq` in the same run. The
+`quest.journal` and `quest.instance` rows require this reference.
+
+`ms` is elapsed milliseconds and `gt` is game days. Both are finite numbers.
+
+`tools/check_store.py STORE --point RUN:CUTOFF` reads an individual story.
+Exit 0 indicates an intact story, 1 indicates damage, and 2 indicates a queue
+gap, missing run, or missing tail at the requested point. The story summary
+counts budget drops as `folded` and oversize drops as `rejected`. Without a
+point, gaps are compatible with exit 0. A point in a store with no
+`store.json` is reported as a missing run. The checker warns when the largest
+recorded `saveUs` exceeds 1,000 microseconds.

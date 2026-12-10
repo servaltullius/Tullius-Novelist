@@ -1,0 +1,51 @@
+#pragma once
+
+#include "Plugin.h"
+
+#include <format>
+#include <iterator>
+
+namespace recorder::plugin
+{
+	std::string CopyText(const char* a_pointer, std::size_t a_limit = 1024);
+	std::string CopyText(const RE::BSFixedString& a_text, std::size_t a_limit = 1024);
+	const char* StringAddress(const RE::BSFixedString& a_text) noexcept;
+	std::string RawValue(std::uintptr_t a_value);
+	const RE::TESForm* LiveForm(const void* a_pointer);
+
+	template <class T>
+	const T* Checked(const void* a_pointer)
+	{
+		const auto* form = LiveForm(a_pointer);
+		return form && form->Is(T::FORMTYPE) ? form->As<T>() : nullptr;
+	}
+
+	std::string Entity(const RE::TESForm& a_form);
+	std::string Key(const RE::TESForm& a_form);
+	double GameDays();
+
+	class Object
+	{
+	public:
+		Object& Raw(std::string_view a_key, std::string_view a_json);
+		Object& Text(std::string_view a_key, std::string_view a_value);
+		Object& RawPointer(std::string_view a_key, const void* a_pointer);
+		Object& Form(std::string_view a_key, const RE::TESForm* a_form, const void* a_pointer = nullptr);
+		Object& Flag(std::string_view a_key, bool a_value);
+		Object& Number(std::string_view a_key, double a_value);
+
+		template <std::integral T>
+		Object& Number(std::string_view a_key, T a_value)
+		{
+			Field(a_key);
+			std::format_to(std::back_inserter(_json), "{}", a_value);
+			return *this;
+		}
+
+		std::string Finish();
+
+	private:
+		void Field(std::string_view a_key);
+		std::string _json{ "{" };
+	};
+}

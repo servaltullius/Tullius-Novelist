@@ -1,0 +1,67 @@
+# tn-trace 1, probe 0.0.13
+127660.580	T1	menu	main	open
+127680.246	T1	menu	loading	close
+129882.777	T1	preload	S1.ess
+129967.231	T1	menu	main	close
+129972.461	T1	menu	loading	open
+130057.796	T1	revert
+145391.186	T1	csload	U1
+145489.689	T1	postload	ok
+145489.694	T1	start	load
+145494.928	T1	menu	loading	close
+152156.329	T1	savegame	S2
+152427.445	T1	cssave	U2	U1	ok
+152518.609	T1	preload	S3.ess
+152603.701	T1	menu	loading	open
+152730.017	T1	revert
+155477.634	T1	csload	U1
+155562.021	T1	postload	ok
+155562.027	T1	start	load
+155570.696	T1	menu	loading	close
+161318.777	T1	savegame	S4
+161600.925	T1	cssave	U3	U1	ok
+161699.024	T1	preload	S5.ess
+161779.362	T1	menu	loading	open
+161914.970	T1	revert
+164691.528	T1	csload	U1
+164771.993	T1	postload	ok
+164772.000	T1	start	load
+164781.133	T1	menu	loading	close
+170479.831	T1	savegame	S6
+170816.275	T1	cssave	U4	U1	ok
+170916.770	T1	preload	S7.ess
+171007.160	T1	menu	loading	open
+171157.272	T1	revert
+173906.105	T1	csload	U1
+173984.802	T1	postload	ok
+173984.808	T1	start	load
+173991.001	T1	menu	loading	close
+179650.517	T1	savegame	S8
+179934.075	T1	cssave	U5	U1	ok
+180022.245	T1	preload	S9.ess
+180104.727	T1	menu	loading	open
+180230.342	T1	revert
+182922.190	T1	csload	U1
+183003.824	T1	postload	ok
+183003.831	T1	start	load
+183008.902	T1	menu	loading	close
+188745.029	T1	savegame	S10
+189267.050	T1	cssave	U6	U1	ok
+189401.875	T1	preload	S11.ess
+189539.976	T1	menu	loading	open
+189716.573	T1	revert
+193402.316	T1	csload	U1
+193515.112	T1	postload	ok
+193515.120	T1	start	load
+193522.326	T1	menu	loading	close
+199330.383	T1	savegame	S12
+199707.116	T1	cssave	U7	U1	ok
+199823.927	T1	preload	S13.ess
+199936.507	T1	menu	loading	open
+200079.139	T1	revert
+203432.783	T1	csload	U1
+203537.250	T1	postload	ok
+203537.257	T1	start	load
+203545.112	T1	menu	loading	close
+209264.959	T1	savegame	S14
+209563.871	T1	cssave	U8	U1	ok

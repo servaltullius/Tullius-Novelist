@@ -1,0 +1,1240 @@
+#include "External.h"
+#include "Recorder.h"
+#include "../src/FormKey.h"
+#include "../src/PollState.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <barrier>
+#include <format>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <stdexcept>
+#include <syncstream>
+#include <utility>
+#include <vector>
+#include <Windows.h>
+
+using namespace recorder;
+using namespace std::chrono_literals;
+
+namespace recorder
+{
+	struct RecorderTestAccess
+	{
+		static std::unique_lock<std::mutex> Lock(Recorder& a_recorder)
+		{
+			return std::unique_lock(a_recorder._mutex);
+		}
+
+		static std::size_t QueueBytes(Recorder& a_recorder)
+		{
+			const auto lock = Lock(a_recorder);
+			return a_recorder._queuedBytes;
+		}
+	};
+}
+
+namespace
+{
+	void Require(bool a_ok, const char* a_message)
+	{
+		if (!a_ok) {
+			throw std::runtime_error(a_message);
+		}
+	}
+
+	std::optional<std::uint64_t> EventAt(Recorder& a_recorder, unsigned a_number,
+		Class a_priority = Class::critical, std::size_t a_payload = 0, Kind a_kind = Kind::level)
+	{
+		const auto observed = a_recorder.Observe();
+		auto body = a_payload ? std::format(R"({{"value":{},"padding":"{}"}})",
+			a_number, std::string(a_payload, 'x')) : std::format(R"({{"value":{}}})", a_number);
+		return a_recorder.RecordEvent(observed.epoch, { a_kind, a_priority, 3.5, std::move(body) },
+			observed.baselinePhase);
+	}
+
+	std::optional<Head> Save(Recorder& a_recorder, bool a_ok = true)
+	{
+		std::optional<Head> head;
+		a_recorder.Save([&](const Record& a_record) {
+			auto candidate = Decode(kRecordVersion, a_record);
+			Require(candidate.state == Cosave::ok, "invalid co-save capture");
+			head = candidate.head;
+			return a_ok;
+		});
+		return head;
+	}
+
+	std::string PointText(const Point& a_point)
+	{
+		return std::format("{}:{}", Hex(a_point.run), a_point.cutoff);
+	}
+
+	std::string RunText(const std::filesystem::path& a_root, Id a_run)
+	{
+		const auto suffix = Hex(a_run) + ".jsonl";
+		for (const auto& entry : std::filesystem::recursive_directory_iterator(a_root / "runs")) {
+			if (entry.path().filename().string().ends_with(suffix)) {
+				std::ifstream input(entry.path(), std::ios::binary);
+				return { std::istreambuf_iterator<char>(input), {} };
+			}
+		}
+		throw std::runtime_error("run file missing");
+	}
+
+	bool Contains(std::string_view a_text, std::string_view a_part)
+	{
+		return a_text.find(a_part) != std::string_view::npos;
+	}
+
+#if TN_MENU_TRACE
+	void MenuTraceRecording(const std::filesystem::path& a_root)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		MenuTraceSignals trace;
+		struct RestoreTrace
+		{
+			MenuTraceSignals* previous;
+			~RestoreTrace() { g_menuTraceSignals = previous; }
+		} const restore{ std::exchange(g_menuTraceSignals, &trace) };
+
+		recorder.NewGame();
+		Require(trace.woke, "menu trace did not record the first queue wake");
+		trace.phase = MenuPhase::observe;
+		const auto observed = recorder.Observe();
+		Require(observed.active, "traced observation was inactive");
+		trace.phase = MenuPhase::emit;
+		const Event menu{ Kind::menu, Class::low, 3.5, R"({"name":"MapMenu","opening":true})" };
+		Require(recorder.RecordEvent(observed.epoch, menu) == 1, "traced menu was not recorded");
+		Require(!recorder.RecordEvent(observed.epoch + 1, menu), "traced menu with the wrong epoch was recorded");
+	}
+#endif
+
+	void Condition1State(const std::filesystem::path& a_root)
+	{
+		Require(Crc32("123456789") == 0xcbf43926, "CRC-32 reference vector");
+		Head initial;
+		Head resumed;
+		Head unreadable;
+		Head missing;
+		Head unloaded;
+		std::vector<Head> branches;
+		{
+			Recorder recorder({ .root = a_root, .runtime = "test" });
+			Require(!Save(recorder), "no-world save produced a point");
+			recorder.NewGame();
+			initial = *Save(recorder);
+			Require(initial.point.cutoff == 0 && *Save(recorder) == initial, "same zero point saved twice");
+			recorder.SaveName("one.ESS");
+			Require(EventAt(recorder, 1) == 1, "first seq");
+			Require(Save(recorder, false)->point.cutoff == 1, "failed callback still captures cutoff");
+			Require(recorder.RecordEvent(recorder.Observe().epoch, { Kind::level, Class::critical, 0, "{}", 1 }) == 2,
+				"failed save dropped an event");
+			const auto old = recorder.Observe();
+			recorder.PreLoad();
+			Require(!EventAt(recorder, 3), "event reached queue during load");
+			recorder.PostLoad(false);
+			Require(!recorder.RecordEvent(old.epoch, { Kind::questObjective, Class::critical, 0, "{}" }),
+				"stale observation reached resumed run");
+			resumed = *Save(recorder);
+			Require(resumed.point.run == initial.point.run && resumed.point.cutoff == 2, "load failure lost its run");
+			Require(EventAt(recorder, 3) == 3, "load failure reset seq");
+
+			recorder.PreLoad();
+			recorder.Revert();
+			recorder.World(recorder.Observe().epoch, false, false);
+			Require(!recorder.Observe().active, "world observation began a run during load");
+			auto data = Encode(resumed);
+			Require(data.size() == 232 && data[32] == std::byte{ 2 } && data[33] == std::byte{ 0 },
+				"HEAD length or byte order differs");
+			Require(Decode(1, data).head == resumed, "HEAD round trip");
+			Require(Decode(2, data).state == Cosave::unreadable &&
+				Decode(1, std::span(data).first(231)).state == Cosave::unreadable &&
+				Decode(1, Record{}).state == Cosave::unreadable, "invalid HEAD accepted");
+			recorder.Load(Decode(1, std::span(data).first(231)));
+			recorder.PostLoad(true);
+			unreadable = *Save(recorder);
+			Require(unreadable.character != initial.character && !unreadable.ancestors.front().run,
+				"unreadable co-save inherited a character");
+			recorder.PreLoad();
+			recorder.Load(Decode(1, data));
+			recorder.PostLoad(false);
+			recorder.PreLoad();
+			recorder.PostLoad(true);
+			missing = *Save(recorder);
+			Require(missing.character != initial.character && missing.character != unreadable.character,
+				"missing load callback reused a candidate");
+
+			recorder.PreLoad();
+			recorder.Revert();
+			recorder.PostLoad(false);
+			Require(!Save(recorder), "failed reverted load left a run");
+			const auto epoch = recorder.Observe().epoch;
+			recorder.World(epoch, true, false);
+			recorder.World(epoch, false, true);
+			Require(!Save(recorder), "open menu allowed coc");
+			recorder.World(epoch, false, false);
+			unloaded = *Save(recorder);
+			Require(unloaded.point.cutoff == 0, "coc did not start");
+			Require(EventAt(recorder, 4, Class::critical, 0, Kind::baseline) == 1 &&
+				!EventAt(recorder, 5, Class::critical, 0, Kind::baseline), "baseline was not emitted exactly once");
+			Require(!recorder.CharacterMenuClosed(recorder.Observe().epoch), "coc scheduled a second baseline");
+
+			auto parent = resumed;
+			for (std::size_t depth = 0; depth < 10; ++depth) {
+				recorder.PreLoad();
+				recorder.Load(Decode(1, Encode(parent)));
+				recorder.PostLoad(true);
+				auto child = *Save(recorder);
+				Require(child.character == initial.character && child.ancestors.front() == parent.point,
+					"load failed to inherit its point or character");
+				Require(depth >= 7 || child.ancestors.back() == Point{}, "early ancestry padding");
+				branches.push_back(child);
+				parent = child;
+			}
+			Require(branches[7].ancestors.back() == resumed.point &&
+				branches[9].ancestors.back() == branches[1].point, "ancestor cap or order");
+
+			// A successful WriteRecord may race a world transition before completion.
+			recorder.Save([&](const Record&) {
+				recorder.NewGame();
+				return true;
+			});
+		}
+		const auto first = RunText(a_root, initial.point.run);
+		Require(!Contains(first, R"("cutoff":1)") && Contains(first, R"("cutoff":2,"name":"one")"),
+			"save line missing or emitted for a failed write");
+		Require(Contains(first, R"("ref":1,)"), "event reference field was lost");
+		Require(Contains(RunText(a_root, unreadable.point.run), R"("cosave":"unreadable")") &&
+			Contains(RunText(a_root, missing.point.run), R"("cosave":"none")") &&
+			Contains(RunText(a_root, unloaded.point.run), R"("by":"coc")"), "start metadata");
+		const auto last = RunText(a_root, branches.back().point.run);
+		const auto firstSave = last.find(R"("k":"save")");
+		Require(firstSave != std::string::npos &&
+			last.find(R"("k":"save")", firstSave + 1) == std::string::npos, "stale save line was emitted");
+		std::cout << "condition 1 synthetic: failed save, unreadable co-save, no callback, failed loads, same point, zero cutoff, eight ancestors, racing save\n";
+	}
+
+	void Condition1Baseline(const std::filesystem::path& a_root)
+	{
+		Id run;
+		{
+			Recorder recorder({ .root = a_root, .runtime = "test" });
+			recorder.NewGame();
+			const auto initial = recorder.Observe();
+			run = initial.run;
+			Require(!initial.baseline && initial.baselinePhase == BaselinePhase::initial, "initial baseline not pending");
+			Require(EventAt(recorder, 1, Class::critical, 0, Kind::baseline) == 1 && recorder.Observe().baseline,
+				"new game did not record an initial baseline");
+			Require(!recorder.CharacterMenuClosed(initial.epoch - 1), "stale menu close scheduled a baseline");
+			Require(recorder.CharacterMenuClosed(initial.epoch), "new game did not schedule a finalized baseline");
+			const auto finalized = recorder.Observe();
+			Require(!finalized.baseline && finalized.baselinePhase == BaselinePhase::finalized,
+				"finalized baseline not pending");
+			Require(!recorder.RecordEvent(initial.epoch, { Kind::baseline, Class::critical, 0, "{}" },
+				initial.baselinePhase), "stale initial baseline replaced finalized data");
+			Require(EventAt(recorder, 2, Class::critical, 0, Kind::baseline) == 2 && recorder.Observe().baseline,
+				"finalized baseline was not recorded");
+			Require(!recorder.CharacterMenuClosed(initial.epoch) &&
+				!EventAt(recorder, 3, Class::critical, 0, Kind::baseline), "duplicate menu close allowed a third baseline");
+
+			const char saveName[]{ '\xb0', '\xa1' };
+			recorder.SaveName({ saveName, sizeof(saveName) });
+			Require(Save(recorder)->point.cutoff == 2, "baseline save cutoff");
+		}
+		const auto rows = RunText(a_root, run);
+		Require(Contains(rows, R"("t":"baseline","c":"critical","d":{"value":1})") &&
+			Contains(rows, R"("t":"baseline","c":"critical","d":{"value":2})"), "new game baselines missing from disk");
+		Require(Contains(rows, R"("name":"%B0%A1")"), "unterminated CP949 save name lost bytes");
+		std::cout << "condition 1 baseline: initial and finalized recorded once, stale observations refused, CP949 save bytes intact\n";
+	}
+
+	void Condition1CompletedQuests(const std::filesystem::path& a_root, std::ostream& a_points)
+	{
+		Point complete;
+		Point dropped;
+		{
+			Recorder recorder({ .root = a_root, .runtime = "test" });
+			recorder.PostLoad(true);
+			const auto observed = recorder.Observe();
+			Require(observed.existingSaveWithoutRecord, "legacy load did not request the quest list");
+			Require(EventAt(recorder, 1, Class::critical, 0, Kind::baseline) == 1, "baseline did not enter queue");
+			auto quests = std::views::iota(0, 201) | std::views::transform([](int a_index) {
+				return std::format(R"({{"key":"test:{}","name":"quest"}})", a_index);
+			});
+			recorder.RecordCompletedQuests(observed.epoch, 3.5, quests);
+			complete = Save(recorder)->point;
+		}
+		{
+			Recorder recorder({ .root = a_root, .queueBytes = 7000, .runtime = "test" });
+			recorder.PostLoad(true);
+			const auto observed = recorder.Observe();
+			Require(EventAt(recorder, 1, Class::critical, 0, Kind::baseline) == 1,
+				"large quest list prevented the baseline");
+			auto quests = std::views::iota(0, 101) | std::views::transform([](int a_index) {
+				return std::format(R"({{"key":"test:{}","name":"{}"}})", a_index, std::string(150, 'x'));
+			});
+			recorder.RecordCompletedQuests(observed.epoch, std::numeric_limits<double>::quiet_NaN(), quests);
+			dropped = Save(recorder)->point;
+		}
+		std::vector<std::ptrdiff_t> sizes;
+		std::istringstream rows(RunText(a_root, complete.run));
+		bool baseline = false;
+		for (std::string line; std::getline(rows, line);) {
+			if (Contains(line, R"("t":"baseline")")) {
+				Require(!Contains(line, R"("completedQuests")"), "quest list is still embedded in the baseline");
+				baseline = true;
+			} else if (Contains(line, R"("t":"quest.completed","c":"critical")")) {
+				Require(baseline, "quest list preceded the baseline");
+				sizes.push_back(std::ranges::count(line, '{') - 2);
+			}
+		}
+		Require(sizes == std::vector<std::ptrdiff_t>{ 100, 100, 1 } && complete.cutoff == 4,
+			"incorrect completed quest batch sizes");
+		const auto limited = RunText(a_root, dropped.run);
+		Require(dropped.cutoff == 3 && Contains(limited, R"("k":"gap","first":2,"last":2,"n":{"quest.completed":1})") &&
+			Contains(limited, R"("gt":0,"t":"quest.completed","c":"critical")"),
+			"dropped quest batch was not skipped or the last batch had an invalid game time");
+		a_points << "completed-quests\t" << PointText(complete) << "\t0\n";
+		a_points << "completed-quests\t" << PointText(dropped) << "\t2\n";
+		std::cout << "condition 1 completed quests: baseline then batches 100/100/1, dropped batch skipped\n";
+	}
+
+	class GateFile final : public RunFile
+	{
+	public:
+		explicit GateFile(std::uint32_t a_error = 0) : _error(a_error) {}
+
+		std::uint32_t Open(const std::filesystem::path& a_path) override
+		{
+			if (_error == ERROR_ACCESS_DENIED || _error == ERROR_PATH_NOT_FOUND) {
+				Block();
+				return std::exchange(_error, 0u);
+			}
+			return _file->Open(a_path);
+		}
+
+		std::uint32_t Append(std::string_view a_line) override
+		{
+			if (!_blocked && a_line.starts_with(R"({"k":"ev",)")) {
+				Block();
+				if (_error) {
+					return std::exchange(_error, 0u);
+				}
+			}
+			return _file->Append(a_line);
+		}
+
+		std::uint32_t Flush() override
+		{
+			const auto error = _file->Flush();
+			std::lock_guard lock(_mutex);
+			_flushed = _released;
+			_changed.notify_all();
+			return error;
+		}
+		void Close() noexcept override { _file->Close(); }
+
+		void Wait()
+		{
+			std::unique_lock lock(_mutex);
+			Require(_changed.wait_for(lock, 5s, [&] { return _blocked; }), "writer did not reach file gate");
+		}
+
+		void Release()
+		{
+			std::lock_guard lock(_mutex);
+			_released = true;
+			_changed.notify_all();
+		}
+
+		void WaitFlushed()
+		{
+			std::unique_lock lock(_mutex);
+			Require(_changed.wait_for(lock, 5s, [&] { return _flushed; }), "writer did not flush after release");
+		}
+
+	private:
+		void Block()
+		{
+			std::unique_lock lock(_mutex);
+			_blocked = true;
+			_changed.notify_all();
+			_changed.wait_for(lock, 5s, [&] { return _released; });
+		}
+
+		std::unique_ptr<RunFile> _file{ MakeRunFile() };
+		std::uint32_t _error;
+		std::mutex _mutex;
+		std::condition_variable _changed;
+		bool _blocked{};
+		bool _released{};
+		bool _flushed{};
+	};
+
+	void Condition3BaselineRetry(const std::filesystem::path& a_root, std::ostream& a_points)
+	{
+		Point dropped;
+		{
+			auto file = std::make_unique<GateFile>();
+			auto* gate = file.get();
+			Recorder recorder({ .root = a_root, .queueBytes = 7000, .runtime = "test" }, std::move(file));
+			recorder.NewGame();
+			Require(EventAt(recorder, 1, Class::critical, 4096) == 1, "blocking event did not enter queue");
+			gate->Wait();
+			Require(!EventAt(recorder, 2, Class::critical, 4096, Kind::baseline) && !recorder.Observe().baseline,
+				"a saturated queue marked the lost baseline as recorded");
+			dropped = Save(recorder)->point;
+			Require(dropped.cutoff == 2, "dropped baseline did not advance cutoff");
+			gate->Release();
+			gate->WaitFlushed();
+			Require(EventAt(recorder, 3, Class::critical, 4096, Kind::baseline) == 3 && recorder.Observe().baseline,
+				"baseline did not enter queue on retry");
+		}
+		const auto rows = RunText(a_root, dropped.run);
+		Require(Contains(rows, R"("k":"gap","first":2,"last":2,"n":{"baseline":1})") &&
+			Contains(rows, R"("k":"ev","seq":3,)") && Contains(rows, R"("t":"baseline","c":"critical","d":{"value":3,)"),
+			"baseline gap or successful retry missing from disk");
+		a_points << "baseline-retry\t" << PointText(dropped) << "\t2\n";
+		std::cout << "condition 3 baseline: queue drop counted as a gap and the next attempt recorded\n";
+	}
+
+	void Condition3PolledCell(const std::filesystem::path& a_root, std::ostream& a_points)
+	{
+		using namespace recorder::plugin;
+		Point point;
+		{
+			auto file = std::make_unique<GateFile>();
+			auto* gate = file.get();
+			Recorder recorder({ .root = a_root, .queueBytes = 7000, .runtime = "test" }, std::move(file));
+			MenuState menus;
+			const auto epoch = recorder.Observe().epoch;
+			const auto observeWorld = [&] {
+				const auto menu = menus.Observe();
+				return recorder.World(epoch, menu.main, menu.loading);
+			};
+			Require(!observeWorld(), "initial menu snapshot allowed a coc run");
+			menus.Set(WorldMenu::loading, true);
+			menus.Set(WorldMenu::main, false);
+			Require(!observeWorld(), "loading screen allowed a coc run");
+			menus.Set(WorldMenu::loading, false);
+			Require(observeWorld(), "closed menus did not permit a coc run");
+
+			CellHistory cells;
+			const auto observed = recorder.Observe();
+			const CellPosition exterior{ false, 1 };
+			const CellPosition interior{ true, 1 };
+			Require(EventAt(recorder, 1, Class::critical, 4096, Kind::baseline) == 1, "cell baseline was dropped");
+			cells.Recorded(observed, exterior, true);
+			Require(!cells.Changed(observed, exterior) && cells.Changed(observed, { false, 2 }),
+				"exterior cell boundary or worldspace change misclassified");
+			Require(cells.Changed(observed, interior), "entering an interior was missed");
+			gate->Wait();
+			Require(!EventAt(recorder, 2, Class::critical, 4096, Kind::cell) && cells.Changed(observed, interior),
+				"dropped cell transition did not remain pending");
+			point = Save(recorder)->point;
+			gate->Release();
+			gate->WaitFlushed();
+			Require(EventAt(recorder, 3, Class::critical, 4096, Kind::cell) == 3, "cell retry was dropped");
+			cells.Recorded(observed, interior);
+			Require(!cells.Changed(observed, interior) && cells.Changed(observed, { true, 2 }) &&
+				cells.Changed(observed, exterior), "interior cell changes or leaving indoors misclassified");
+		}
+		const auto rows = RunText(a_root, point.run);
+		Require(point.cutoff == 2 && Contains(rows, R"("n":{"cell":1})") &&
+			Contains(rows, R"("t":"cell","c":"critical","d":{"value":3,)"), "cell gap or retry missing from disk");
+		a_points << "polled-cell\t" << PointText(point) << "\t2\n";
+		std::cout << "condition 3 polled cell: menu gate, spatial filters, rejected transition retried\n";
+	}
+
+	void Condition3Queue(const std::filesystem::path& a_root, std::ostream& a_points)
+	{
+		constexpr unsigned payload = 4096;
+		Point first;
+		Point second;
+		Point third;
+		{
+			auto file = std::make_unique<GateFile>();
+			auto* gate = file.get();
+			Recorder recorder({ .root = a_root, .queueBytes = 16800, .runtime = "test" }, std::move(file));
+			// The event in WriteFile still consumes queue capacity.
+			Require(EventAt(recorder, 0) == std::nullopt, "accepted event outside run");
+			recorder.NewGame();
+			Require(EventAt(recorder, 1, Class::critical, payload) == 1, "first critical event dropped");
+			gate->Wait();
+			Require(!EventAt(recorder, 2, Class::low, payload, Kind::skill), "low event crossed half budget");
+			Require(EventAt(recorder, 3, Class::normal, payload, Kind::item) == 3, "normal dropped under budget");
+			Require(!EventAt(recorder, 4, Class::normal, payload, Kind::item), "normal crossed 70% budget");
+			Require(EventAt(recorder, 5, Class::critical, payload) == 5, "critical dropped under budget");
+			Require(!EventAt(recorder, 6, Class::critical, payload), "critical exceeded budget with in-flight event");
+			first = Save(recorder)->point;
+			Require(!EventAt(recorder, 7, Class::critical, payload), "critical exceeded budget after save");
+			second = Save(recorder)->point;
+			Require(!EventAt(recorder, 8, Class::low, payload, Kind::skill), "low exceeded budget before end");
+			third = { first.run, 8 };
+			recorder.Revert();
+			gate->Release();
+		}
+		const auto text = RunText(a_root, first.run);
+		Require(first.cutoff == 6 && second.cutoff == 7, "gap cutoff snapshot");
+		for (const auto [number, kind] : { std::pair{ 2, "skill" }, { 4, "item" }, { 6, "level" },
+			{ 7, "level" }, { 8, "skill" } }) {
+			Require(Contains(text, std::format(R"("k":"gap","first":{},"last":{},"n":{{"{}":1}})",
+				number, number, kind)), "gap does not cover the exact kind and seq");
+		}
+		for (unsigned number : { 1, 3, 5 }) {
+			Require(Contains(text, std::format(R"("k":"ev","seq":{},)", number)), "accepted event missing");
+		}
+		Require(Contains(text, R"("reason":"revert","last":8)"), "end did not follow the last gap");
+		for (const auto& point : { first, second, third }) {
+			a_points << "queue\t" << PointText(point) << "\t2\n";
+		}
+		std::cout << "condition 3 saturation: 3 retained events, 5 exact gaps, cutoffs 6 and 7 protect gap boundaries\n";
+	}
+
+	void Condition4Failure(const std::filesystem::path& a_root, std::ostream& a_points,
+		std::uint32_t a_error, const char* a_store)
+	{
+		const auto path = a_root / a_store;
+		Point broken;
+		Point recovered;
+		double us = 0;
+		{
+			auto file = std::make_unique<GateFile>(a_error);
+			auto* gate = file.get();
+			Recorder recorder({ .root = path, .runtime = "test" }, std::move(file));
+			recorder.NewGame();
+			EventAt(recorder, 1);
+			gate->Wait();
+			const auto begin = Clock::now();
+			const auto head = *Save(recorder);
+			us = std::chrono::duration<double, std::micro>(Clock::now() - begin).count();
+			broken = head.point;
+			gate->Release();
+			Require(us < 1000 && broken.cutoff == 1, "save waited for a blocked writer or wrote a wrong cutoff");
+			const auto deadline = Clock::now() + 5s;
+			while (!recorder.TakeNotice()) {
+				Require(Clock::now() < deadline, "missing failure notification");
+				std::this_thread::sleep_for(1ms);
+			}
+			Require(recorder.LastError() == a_error && !recorder.TakeNotice(), "wrong error or duplicate notification");
+			Require(EventAt(recorder, 2) == 2 && Save(recorder)->point.cutoff == 2,
+				"failure stopped sequence or co-save writes");
+			recorder.PreLoad();
+			recorder.Revert();
+			recorder.Load(Decode(1, Encode(head)));
+			recorder.PostLoad(true);
+			EventAt(recorder, 3);
+			recovered = Save(recorder)->point;
+			Require(!recorder.TakeNotice(), "duplicate notification");
+		}
+		Require(Contains(RunText(path, recovered.run), R"("seq":1,)"), "writer did not recover on next run");
+		a_points << a_store << '\t' << PointText(broken) << "\t2\n";
+		a_points << a_store << '\t' << PointText(recovered) << "\t2\n";
+		std::cout << "condition 4 " << a_store << ": save " << us
+			<< " us under blocked file API, co-save intact, one notification, next run recorded\n";
+	}
+
+	void Condition4Schema(const std::filesystem::path& a_root)
+	{
+		std::filesystem::create_directories(a_root);
+		const auto marker = a_root / "store.json";
+		std::ofstream(marker, std::ios::binary) << "{\"schema\":2}\n";
+		{
+			Recorder recorder({ .root = a_root, .runtime = "test" });
+			recorder.NewGame();
+			EventAt(recorder, 1);
+			Require(Save(recorder)->point.cutoff == 1, "future schema blocked co-save");
+		}
+		std::ifstream input(marker, std::ios::binary);
+		const std::string text{ std::istreambuf_iterator<char>(input), {} };
+		Require(text == "{\"schema\":2}\n" && !std::filesystem::exists(a_root / "runs") &&
+			!std::filesystem::exists(a_root / "health.json"), "wrote into a newer schema");
+		std::cout << "condition 4 future store: co-save intact, store schema 2 untouched\n";
+	}
+
+	void DetailQueueLimit(const std::filesystem::path& a_root, std::ostream& a_points)
+	{
+		Point point;
+		{
+			auto file = std::make_unique<GateFile>();
+			auto* gate = file.get();
+			Recorder recorder({ .root = a_root, .queueBytes = 8192, .runtime = "test", .detailPerSec = 0 },
+				std::move(file));
+			recorder.NewGame();
+			Require(EventAt(recorder, 1) == 1, "could not pin the writer");
+			gate->Wait();
+			Require(EventAt(recorder, 2, Class::detail, 1000) == 2, "detail below 30% was dropped");
+			Require(!EventAt(recorder, 3, Class::detail, 1000), "detail above 30% was accepted");
+			Require(EventAt(recorder, 4, Class::low, 1000) == 4, "same event exceeded the low queue limit");
+			gate->Release();
+			point = Save(recorder)->point;
+		}
+		Require(point.cutoff == 4, "detail queue drop did not consume seq");
+		a_points << "detail-queue\t" << PointText(point) << "\t2\n";
+	}
+
+	void DetailBudget(const std::filesystem::path& a_root, std::ostream& a_points)
+	{
+		Point first;
+		Point second;
+		{
+			auto file = std::make_unique<GateFile>();
+			auto* gate = file.get();
+			Recorder recorder({ .root = a_root, .queueBytes = 32768, .runtime = "test", .detailPerSec = 2 },
+				std::move(file));
+			recorder.NewGame();
+			const auto epoch = recorder.Observe().epoch;
+			Require(EventAt(recorder, 1) == 1, "could not pin the writer before timing the detail window");
+			gate->Wait();
+			for (unsigned i = 2; i <= 21; ++i) {
+				Require(EventAt(recorder, i, Class::detail) == i, "detail limit was not clamped to 20");
+			}
+			Require(!EventAt(recorder, 22, Class::detail), "21st detail exceeded its budget");
+			Require(!EventAt(recorder, 23, Class::detail), "22nd detail exceeded its budget");
+			recorder.RecordGap(epoch - 1, Kind::external, GapReason::oversize);
+			recorder.RecordGap(epoch, Kind::external, GapReason::oversize);
+			Require(!EventAt(recorder, 25, Class::detail, 10000), "detail queue limit did not take precedence");
+			Require(!EventAt(recorder, 26, Class::detail), "detail budget reset prematurely");
+			recorder.RecordGap(epoch, Kind::external, GapReason::oversize);
+			recorder.Save([&](const Record& a_record) {
+				first = Decode(kRecordVersion, a_record).head.point;
+				recorder.RecordGap(epoch, Kind::external, GapReason::oversize);
+				return true;
+			});
+			gate->Release();
+			std::this_thread::sleep_for(1050ms);
+			Require(EventAt(recorder, 29, Class::detail) == 29, "detail budget did not renew after a second");
+			second = Save(recorder)->point;
+			recorder.Revert();
+			recorder.NewGame();
+			for (unsigned i = 1; i <= 20; ++i) {
+				Require(EventAt(recorder, i, Class::detail) == i, "new run inherited previous detail budget");
+			}
+		}
+		Require(first.cutoff == 27 && second.cutoff == 29, "mixed gap cutoff or epoch mismatch");
+		a_points << "detail-budget\t" << PointText(first) << "\t2\n";
+		a_points << "detail-budget\t" << PointText(second) << "\t2\n";
+		{
+			Recorder recorder({ .root = a_root / "unlimited", .runtime = "test", .detailPerSec = 0 });
+			recorder.NewGame();
+			for (unsigned i = 1; i <= 201; ++i) {
+				Require(EventAt(recorder, i, Class::detail) == i, "unlimited detail was budgeted");
+			}
+		}
+		std::cout << "A1 detail: queue precedence, mixed gaps, safe cutoffs, renewed and unlimited budget\n";
+	}
+
+	void BoundedGapSwitches(const std::filesystem::path& a_root, std::ostream& a_points,
+		GapReason a_firstReason, Kind a_secondKind, GapReason a_secondReason)
+	{
+		constexpr unsigned pairs = 3000;
+		constexpr std::size_t limit = 8192;
+		auto file = std::make_unique<GateFile>();
+		auto* gate = file.get();
+		Recorder recorder({ .root = a_root, .queueBytes = limit, .runtime = "test" }, std::move(file));
+		recorder.NewGame();
+		Require(EventAt(recorder, 1) == 1, "could not pin the writer before alternating drop reasons");
+		gate->Wait();
+		const auto epoch = recorder.Observe().epoch;
+		const auto dropPair = [&] {
+			recorder.RecordGap(epoch, Kind::level, a_firstReason);
+			recorder.RecordGap(epoch, a_secondKind, a_secondReason);
+		};
+		for (unsigned i = 0; i < pairs; ++i) {
+			dropPair();
+		}
+		Require(RecorderTestAccess::QueueBytes(recorder) <= limit, "alternating drop reasons exceeded the queue limit");
+
+		Point first;
+		recorder.Save([&](const Record& a_record) {
+			first = Decode(kRecordVersion, a_record).head.point;
+			dropPair();
+			return true;
+		});
+		const auto second = Save(recorder)->point;
+		gate->Release();
+		recorder.Revert();
+		Require(first.cutoff == 1 + 2 * pairs && second.cutoff == first.cutoff + 2,
+			"alternating drops lost seqs across a save cutoff");
+		for (const auto point : { first, second }) {
+			a_points << a_root.filename().string() << '\t' << PointText(point) << "\t2\n";
+		}
+	}
+
+	void InvalidGapEnums(const std::filesystem::path& a_root)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		recorder.NewGame();
+		const auto epoch = recorder.Observe().epoch;
+		recorder.RecordGap(epoch, Kind::count, GapReason::queue);
+		recorder.RecordGap(epoch, static_cast<Kind>(-1), GapReason::budget);
+		Require(EventAt(recorder, 1) == 1, "invalid gap kind modified an empty gap or seq");
+		recorder.RecordGap(epoch, Kind::level, GapReason::oversize);
+		recorder.RecordGap(epoch, Kind::level, static_cast<GapReason>(-1));
+		recorder.RecordGap(epoch, Kind::level, static_cast<GapReason>(3));
+		Require(EventAt(recorder, 3) == 3, "invalid gap reason modified a pending gap or seq");
+	}
+
+	void GapAcrossLoadAndRevert(const std::filesystem::path& a_root, Kind a_kind, GapReason a_reason)
+	{
+		Id firstRun;
+		{
+			Recorder recorder({ .root = a_root, .runtime = "test" });
+			recorder.NewGame();
+			firstRun = recorder.Observe().run;
+			Require(EventAt(recorder, 1) == 1, "could not start gap lifecycle test");
+			recorder.PreLoad();
+			recorder.RecordGap(recorder.Observe().epoch, a_kind, a_reason);
+			recorder.PostLoad(false);
+			Require(EventAt(recorder, 2) == 2, "gap during PreLoad consumed a seq");
+
+			recorder.RecordGap(recorder.Observe().epoch, a_kind, a_reason);
+			recorder.Revert();
+			const auto reverted = recorder.Observe();
+			Require(!reverted.run, "Revert left an active run");
+			recorder.RecordGap(reverted.epoch, a_kind, a_reason);
+			recorder.NewGame();
+			Require(EventAt(recorder, 1) == 1, "gap after Revert consumed a seq in the next run");
+		}
+		const auto gap = Line(std::format(R"({{"k":"gap","first":3,"last":3,"n":{{"{}":1}},"reason":"{}")",
+			Name(a_kind), Name(a_reason)));
+		const auto end = Line(R"({"k":"end","reason":"revert","last":3)");
+		Require(RunText(a_root, firstRun).ends_with(gap + end), "Revert did not write the open gap before end.last");
+	}
+
+	void SaveTiming(const std::filesystem::path& a_root)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		recorder.NewGame();
+		std::atomic_bool locked{};
+		std::atomic_bool returning{};
+		std::jthread contender;
+		recorder.Save([&](const Record&) {
+			contender = std::jthread([&] {
+				auto lock = RecorderTestAccess::Lock(recorder);
+				locked.store(true);
+				locked.notify_one();
+				returning.wait(false);
+				std::this_thread::sleep_for(50ms);
+			});
+			locked.wait(false);
+			returning.store(true);
+			returning.notify_one();
+			return true;
+		});
+	}
+
+	void ExternalPayloads(const std::filesystem::path& a_root, std::ostream& a_points)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		recorder.NewGame();
+		const auto epoch = recorder.Observe().epoch;
+		const std::string fields = R"("v":1,"kind":"custom","occurrenceId":"42","rating":"general","certainty":"fact","source":"test")";
+		const auto submit = [&](const std::string& a_json, float a_version = 1) {
+			RecordExternal(recorder, epoch, 3.5, a_version, a_json.c_str());
+		};
+
+		submit("{" + fields + "}");
+		auto boundary = "{" + fields + R"(,"padding":")";
+		boundary.append(4096 - boundary.size() - 2, 'x');
+		boundary += "\"}";
+		Require(boundary.size() == 4096, "external test input was not sized to 4096 bytes");
+		submit(boundary);
+		boundary.insert(boundary.size() - 2, 1, 'x');
+		submit(boundary);
+		std::string korean;
+		for (int i = 0; i < 200; ++i) {
+			korean += "한";
+		}
+		submit("{" + fields + R"(,"text":)" + Quote(korean) + "}");
+		submit("{" + fields + R"(,"text":)" + Quote(korean + "한") + "}");
+		submit("{\r\n" + fields + ",\"other\":[null,true,false,-2.1e+4],\"text\":\"\\uD83D\\uDE00\"}");
+		submit("{" + fields + ",}");
+		submit("{" + fields + R"(,"source":"duplicate"})");
+		submit("{" + fields + R"(,"nested":[{"name":1,"\u006eame":2}]})");
+		submit("{" + fields + ",\"invalid\":\"\xc0\x80\"}");
+		submit("{" + fields + R"(,"text":"\uD800"})");
+		submit("{" + fields + R"(,"text":"\uDC00"})");
+		submit("{" + fields + ",\"text\":\"a\tb\"}");
+		RecordExternal(recorder, epoch, 3.5, 1.0f, nullptr);
+		submit("[" + fields + "]");
+		submit("{" + fields + R"(,"other":01})");
+		submit("{" + fields + "}", 2);
+		submit("{" + fields + "}", std::numeric_limits<float>::quiet_NaN());
+		submit(R"({"v":2)" + fields.substr(5) + "}");
+		submit(R"({"v":-1)" + fields.substr(5) + "}");
+		submit(R"({"v":1e99999999)" + fields.substr(5) + "}");
+		submit(R"({"v":"1")" + fields.substr(5) + "}");
+		submit(R"({"v":1.00000000000000000001)" + fields.substr(5) + "}");
+		submit(R"({"v":0.01e+2)" + fields.substr(5) + "}");
+		submit(R"({"v":1,"kind":"custom","occurrenceId":"42","rating":"general","certainty":"fact"})");
+		submit(R"({"v":1,"kind":"unknown","occurrenceId":"42","rating":"general","certainty":"fact","source":"test"})");
+		submit(R"({"v":1,"kind":"custom","occurrenceId":"","rating":"general","certainty":"fact","source":"test"})");
+		submit("{" + fields + R"(,"text":1})");
+		const auto point = Save(recorder)->point;
+		Require(point.cutoff == 6, "external rejections or acceptances consumed incorrect seqs");
+		a_points << "external\t" << PointText(point) << "\t0\n";
+	}
+
+	void ExternalDepthAndNumbers(const std::filesystem::path& a_root)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		recorder.NewGame();
+		const auto epoch = recorder.Observe().epoch;
+		const auto& badJson = recorder.Counts().externalRejected.at(static_cast<std::size_t>(ExternalRejection::badJson));
+		const std::string prefix = R"({"v":1,"kind":"custom","occurrenceId":"limits","rating":"general","certainty":"fact","source":"test","extra":)";
+		const auto check = [&](std::string a_value, bool a_valid, const char* a_message) {
+			const auto before = badJson.load();
+			const auto json = prefix + a_value + '}';
+			RecordExternal(recorder, epoch, 3.5, 1.0f, json.c_str());
+			Require(badJson.load() == before + (a_valid ? 0 : 1), a_message);
+		};
+		check(std::string(31, '[') + "0" + std::string(31, ']'), true, "JSON depth 32 rejected");
+		check(std::string(32, '[') + "0" + std::string(32, ']'), false, "JSON depth 33 accepted");
+		std::string nestedObject = "0";
+		for (int depth = 2; depth <= 32; ++depth) {
+			nestedObject = R"({"key":)" + nestedObject + '}';
+		}
+		check(nestedObject, true, "JSON object depth 32 rejected");
+		check(R"({"key":)" + nestedObject + '}', false, "JSON object depth 33 accepted");
+		check("1e308", true, "finite JSON number rejected");
+		check("1e309", false, "positive JSON overflow accepted");
+		check("-1e309", false, "negative JSON overflow accepted");
+		check("-1e-999", true, "JSON underflow rejected");
+		Require(Save(recorder)->point.cutoff == 4, "valid depth and number inputs did not enter the queue");
+	}
+
+	void ExternalSyntaxAndText(const std::filesystem::path& a_root)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		recorder.NewGame();
+		const auto epoch = recorder.Observe().epoch;
+		const std::string fields = R"("kind":"custom","occurrenceId":"syntax")";
+		const std::string values = R"(,"rating":"general","certainty":"fact","source":"test")";
+		const auto withVersion = R"({"v":1,)" + fields;
+		const auto body = withVersion + values;
+		const auto valid = body + '}';
+		const auto submit = [&](const std::string& a_json) {
+			RecordExternal(recorder, epoch, 3.5, 1.0f, a_json.c_str());
+		};
+		const auto reject = [&](const std::string& a_json, ExternalRejection a_reason, const char* a_message) {
+			const auto& counter = recorder.Counts().externalRejected.at(static_cast<std::size_t>(a_reason));
+			const auto before = counter.load();
+			submit(a_json);
+			Require(counter.load() == before + 1, a_message);
+		};
+
+		using enum ExternalRejection;
+		reject(valid + " 1", badJson, "trailing JSON number did not count as badJson");
+		reject(valid + "{}", badJson, "trailing JSON object did not count as badJson");
+		reject(body + R"(,"extra":[1,]})", badJson, "array trailing comma did not count as badJson");
+		reject(body + ",}", badJson, "object trailing comma did not count as badJson");
+		reject(body + R"(,"text":"\x"})", badJson, "unknown escape did not count as badJson");
+		reject(body + R"(,"text":"\u123"})", badJson, "short Unicode escape did not count as badJson");
+		reject(body + R"(,"text":"\uD83D\u0041"})", badJson, "invalid surrogate pair did not count as badJson");
+		reject('{' + fields + values + '}', badSchema, "missing v did not count as badSchema");
+		reject(withVersion + R"(,"rating":"invalid","certainty":"fact","source":"test"})",
+			badSchema, "invalid rating did not count as badSchema");
+		reject(withVersion + R"(,"rating":"general","certainty":"invalid","source":"test"})",
+			badSchema, "invalid certainty did not count as badSchema");
+		reject(withVersion + R"(,"rating":"general","certainty":"fact","source":""})",
+			badSchema, "empty source did not count as badSchema");
+
+		submit(body + ",\"text\":\"line\xe2\x80\xa8" "paragraph\xe2\x80\xa9" "end\"}");
+		Require(Save(recorder)->point.cutoff == 1, "raw Unicode line and paragraph separators were not accepted");
+
+		constexpr std::string_view smile = "\xf0\x9f\x98\x80";
+		std::string emoji;
+		for (int i = 0; i < 200; ++i) {
+			emoji += smile;
+		}
+		submit(body + R"(,"text":)" + Quote(emoji) + '}');
+		emoji += smile;
+		reject(body + R"(,"text":)" + Quote(emoji) + '}', badSchema, "201 four-byte characters did not count as badSchema");
+		Require(Save(recorder)->point.cutoff == 2, "200 four-byte characters were not accepted at the boundary");
+		std::cout << "A1 external: syntax and schema rejections, Unicode separators and 200 four-byte code points\n";
+	}
+
+	unsigned g_moveAttempts{};
+	unsigned g_moveFailures{};
+	std::uint32_t g_moveError{ ERROR_SHARING_VIOLATION };
+
+	std::uint32_t ShareViolation(const std::filesystem::path& a_temp, const std::filesystem::path& a_dest,
+		std::uint32_t a_flags)
+	{
+		if (++g_moveAttempts <= g_moveFailures) {
+			return g_moveError;
+		}
+		return MoveFileExW(a_temp.c_str(), a_dest.c_str(), a_flags) ? ERROR_SUCCESS : GetLastError();
+	}
+
+	void PublishRetry(const std::filesystem::path& a_root)
+	{
+		StoreStatus status;
+		Store store(a_root, MakeRunFile(), status, ShareViolation);
+		g_moveError = ERROR_SHARING_VIOLATION;
+		g_moveAttempts = 0;
+		g_moveFailures = 3;
+		const auto started = Clock::now();
+		store.Begin(NewId(), std::chrono::system_clock::now());
+		Require(store.Open() && g_moveAttempts == 4 && Clock::now() - started >= 170ms &&
+			std::filesystem::is_regular_file(a_root / "store.json"), "marker failed to publish on last retry");
+
+		g_moveError = ERROR_ACCESS_DENIED;
+		g_moveAttempts = 0;
+		g_moveFailures = 2;
+		store.Health("{}", 123, R"("journalDropped":0)");
+		Require(g_moveAttempts == 3 && std::filesystem::is_regular_file(a_root / "health.json"),
+			"health failed to publish after transient access denied");
+		g_moveError = ERROR_DISK_FULL;
+		g_moveAttempts = 0;
+		g_moveFailures = 4;
+		store.Health("{}", 456, R"("journalDropped":0)");
+		Require(g_moveAttempts == 1 && store.Open(), "non-retryable publish error should not retry");
+		g_moveError = ERROR_SHARING_VIOLATION;
+		g_moveAttempts = 0;
+		g_moveFailures = 4;
+		store.Health("{}", 456, R"("journalDropped":0)");
+		Require(g_moveAttempts == 4 && store.Open(), "health exceeded the three-retry cap");
+		std::ifstream health(a_root / "health.json", std::ios::binary);
+		const std::string text{ std::istreambuf_iterator<char>(health), {} };
+		Require(Contains(text, R"("queuePeakBytes":123,)"), "failed publish replaced the previous health file");
+		for (const auto& entry : std::filesystem::directory_iterator(a_root)) {
+			Require(entry.path().extension() != ".tmp", "failed publish leaked a temporary file");
+		}
+		store.Close();
+	}
+
+	void FormKeyMatchesFormat()
+	{
+		const std::string_view prefixes[]{ "", "Skyrim.esm", "100%25.esp", "한글.esp", "%C7%D1.esp",
+			std::string_view("a\0b", 3) };
+		const std::uint32_t ids[]{ 0, 1, 0xF, 0x10, 0xFF, 0x100, 0xFFF, 0x1000,
+			0xFFFFFF, 0x1000000, 0xFE000FFF, 0xFF000123, 0xFFFFFFFF };
+		for (const auto id : ids) {
+			for (const auto prefix : prefixes) {
+				Require(plugin::FormKey(prefix, id) == std::format("{}:{:X}", prefix, id),
+					"plugin form key changed bytes");
+			}
+			Require(plugin::FormKey("dyn", id, true) == std::format("dyn:{:08X}", id), "dynamic form key changed bytes");
+			Require(plugin::FormKey("id", id, true) == std::format("id:{:08X}", id), "fileless form key changed bytes");
+		}
+	}
+
+	void FileKeyCacheConcurrent()
+	{
+		constexpr std::size_t fileCount = 4;
+		constexpr std::size_t workerCount = 8;
+		const std::array<int, fileCount> files{};
+		const std::array<std::string_view, fileCount> prefixes{
+			"Skyrim.esm", "ExampleWithALongFilename.esp", "100%25.esl", "Update.esm"
+		};
+		plugin::FileKeyCache<fileCount> cache;
+		std::atomic_uint reads{};
+		const auto read = [&](std::size_t a_index) {
+			++reads;
+			return std::string(prefixes[a_index]);
+		};
+		std::array<std::array<std::string_view, fileCount>, workerCount> seen{};
+		std::barrier start(static_cast<std::ptrdiff_t>(workerCount));
+		std::array<std::jthread, workerCount> workers;
+		for (std::size_t worker = 0; worker < workerCount; ++worker) {
+			workers[worker] = std::jthread([&, worker] {
+				std::string fallback;
+				start.arrive_and_wait();
+				seen[worker][0] = cache.Get(&files[0], fallback, [&] { return read(0); });
+				for (std::size_t step = 0; step < fileCount - 1; ++step) {
+					const auto index = 1 + (worker + step) % (fileCount - 1);
+					seen[worker][index] = cache.Get(&files[index], fallback, [&] { return read(index); });
+				}
+			});
+		}
+		for (auto& worker : workers) {
+			worker.join();
+		}
+		const auto initialReads = reads.load();
+		Require(initialReads >= fileCount, "file key cache skipped a required read");
+		for (std::size_t index = 0; index < fileCount; ++index) {
+			std::string fallback;
+			const auto hit = cache.Get(&files[index], fallback, [&] { return read(index); });
+			Require(hit == prefixes[index], "file key cache returned the wrong prefix");
+			for (const auto& worker : seen) {
+				Require(worker[index] == hit && worker[index].data() == hit.data(),
+					"concurrent lookups did not return the same published prefix");
+			}
+		}
+		Require(reads == initialReads, "file key cache read again on a hit");
+	}
+
+	void FileKeyCacheFallback()
+	{
+		plugin::FileKeyCache<1> cache;
+		const int first = 1;
+		const int second = 2;
+		std::string fallback;
+		Require(cache.Get(&first, fallback, [] { return std::string{}; }).empty(),
+			"empty file name did not return an empty prefix");
+		Require(cache.Get(&first, fallback, [] { return std::string("First.esm"); }) == "First.esm",
+			"empty file name was cached");
+		Require(cache.Get(&second, fallback, [] { return std::string("Second.esm"); }) == "Second.esm",
+			"full file key cache did not use the uncached prefix");
+		Require(cache.Get(&second, fallback, [] { return std::string("SecondAgain.esm"); }) == "SecondAgain.esm",
+			"full file key cache retained an uncached prefix");
+		Require(cache.Get(&first, fallback, [] { return std::string{}; }) == "First.esm",
+			"full file key cache lost a published prefix");
+	}
+
+	void AppendQuotedMatchesQuote()
+	{
+		struct Sample
+		{
+			std::string_view text;
+			std::string_view quoted;
+		};
+		const Sample samples[]{
+			{ "", R"("")" },
+			{ R"(a"b\c)", R"("a\"b\\c")" },
+			{ std::string_view("a\0\b\f\n\r\t\x1F\x7F", 9), R"("a\u0000\u0008\u000c\n\r\t\u001f\u007f")" },
+			{ "\xC2\x80\xC2\x9F\xC2\xA0", "\"\\u0080\\u009f\xC2\xA0\"" },
+			{ "\xE2\x80\xA8\xE2\x80\xA9", R"("\u2028\u2029")" },
+			{ "한글\xF0\x9F\x98\x80", "\"한글\xF0\x9F\x98\x80\"" },
+			{ "\xFF\xC0\xAF\xED\xA0\x80", R"("\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd")" },
+			{ "\xE2\x80", R"("\ufffd\ufffd")" },
+			{ "\xE2!\x82", R"("\ufffd!\ufffd")" }
+		};
+		const std::string field = R"({"field":)";
+		for (const auto& sample : samples) {
+			auto json = field;
+			AppendQuoted(json, sample.text);
+			Require(json == field + Quote(sample.text), "append changed Quote output bytes");
+			Require(std::string_view(json).substr(field.size()) == sample.quoted, "quoted text changed legacy escape bytes");
+		}
+	}
+
+	void TravelOriginState()
+	{
+		const auto t0 = Clock::now();
+		recorder::plugin::TravelOrigin travel;
+		const plugin::TravelPlace origin{ 1, 2, 3 };
+		travel.Map(1, true, origin, t0);
+		travel.Map(1, false, {}, t0);
+		travel.Play(1, t0 + 200ms);
+		Require(travel.Take(1) == origin, "short grace window after map close dropped origin prematurely");
+		travel.Map(1, true, origin, t0);
+		travel.Map(1, false, {}, t0);
+		travel.Play(1, t0 + 1100ms);
+		Require(!travel.Take(1), "map-only visit retained a travel origin past grace window");
+		travel.Map(1, true, origin, t0);
+		travel.Map(1, false, {}, t0);
+		travel.Move(1);
+		Require(!travel.Take(1), "walk move without loading retained a travel origin");
+		travel.Map(1, true, origin, t0);
+		travel.Map(1, false, {}, t0);
+		travel.Loading(1, true, t0);
+		travel.Loading(1, false, t0 + 100ms);
+		travel.Move(1);
+		travel.Play(1, t0 + 500ms);
+		Require(travel.Take(1) == origin && !travel.Take(1), "fast travel failed to preserve origin across load-close move");
+		travel.Map(1, true, plugin::TravelPlace{ 4, 5, 6 }, t0);
+		travel.Map(1, false, {}, t0);
+		travel.Loading(1, true, t0);
+		travel.Loading(1, false, t0 + 100ms);
+		travel.Play(1, t0 + 2500ms);
+		Require(!travel.Take(1), "non-fast-travel loading did not expire travel origin");
+		travel.Map(1, true, origin, t0);
+		Require(!travel.Take(2), "new epoch reused a travel origin");
+		travel.Map(1, true, origin, t0);
+		Require(!travel.Take(2), "stale map event reopened a travel origin");
+		travel.Map(2, true, plugin::TravelPlace{}, t0);
+		travel.Map(2, false, {}, t0);
+		travel.Play(2, t0 + 200ms);
+		Require(travel.Take(2) == plugin::TravelPlace{}, "captured place with all zero IDs was lost");
+		travel.Map(2, true, {}, t0);
+		Require(!travel.Take(2), "opening the map without a player created an origin");
+	}
+
+	void EquipScheduleState()
+	{
+		recorder::plugin::EquipSchedule equipment;
+		const Observation run{ 1, true, NewId(), true, false };
+		const auto t0 = Clock::time_point{};
+		const std::uint32_t actor = 42;
+		const std::vector onlyActor{ actor };
+
+		equipment.Ensure(run, actor, false, t0);
+		Require(equipment.TakeDue(run, t0 + 2s).empty(), "unchanged actor with a snapshot was rescheduled");
+		equipment.Ensure(run, actor, true, t0);
+		equipment.Ensure(run, actor, true, t0 + 1s);
+		Require(equipment.TakeDue(run, t0 + 1499ms).empty(), "baseline was due before settling");
+		Require(equipment.TakeDue(run, t0 + 1500ms) == onlyActor, "repeated baseline request postponed the deadline");
+		Require(equipment.TakeDue(run, t0 + 2s).empty(), "due reservation was consumed twice");
+
+		equipment.Changed(run, actor, t0 + 2s);
+		equipment.Changed(run, actor, t0 + 3s);
+		Require(equipment.TakeDue(run, t0 + 3500ms).empty(), "new equip event did not extend the deadline");
+		equipment.Changed(run, actor, t0 + 4s);
+		equipment.Changed(run, actor, t0 + 5s);
+		equipment.Changed(run, actor, t0 + 6s);
+		Require(equipment.TakeDue(run, t0 + 6999ms).empty(), "equip deadline was earlier than the 5-second cap");
+		Require(equipment.TakeDue(run, t0 + 7s) == onlyActor, "equip burst exceeded the 5-second cap");
+
+		equipment.Unavailable(run, actor);
+		Require(equipment.TakeDue(run, t0 + 10s).empty(), "unavailable actor was retried before reappearing");
+		const Observation laterEpoch{ 2, true, run.run, true, false };
+		equipment.Ensure(laterEpoch, actor, false, t0 + 10s);
+		Require(equipment.TakeDue(laterEpoch, t0 + 11499ms).empty(), "returning actor did not get a fresh deadline");
+		Require(equipment.TakeDue(laterEpoch, t0 + 11500ms) == onlyActor,
+			"returning actor with a snapshot lost its pending observation");
+
+		equipment.Changed(laterEpoch, actor, t0 + 12s);
+		equipment.Unavailable(laterEpoch, actor);
+		equipment.Ensure(laterEpoch, actor, true, t0 + 13s);
+		Require(equipment.TakeDue(run, t0 + 14s).empty(), "old epoch consumed the current reservation");
+		Require(equipment.TakeDue(laterEpoch, t0 + 13500ms) == onlyActor,
+			"unavailability or retry replaced a newer equip burst");
+
+		equipment.Unavailable(laterEpoch, actor);
+		equipment.Changed(laterEpoch, actor + 1, t0 + 14s);
+		const Observation nextRun{ 3, true, NewId(), false, false };
+		equipment.Ensure(nextRun, actor, false, t0 + 15s);
+		equipment.Unavailable(laterEpoch, actor);
+		equipment.Changed(laterEpoch, actor + 1, t0 + 15s);
+		equipment.Ensure(nextRun, actor, false, t0 + 16s);
+		Require(equipment.TakeDue(nextRun, t0 + 18s).empty(), "new run inherited an old equip reservation or retry");
+
+		equipment.Unavailable(nextRun, actor);
+		equipment.Changed(nextRun, actor, t0 + 19s);
+		Require(equipment.TakeDue(nextRun, t0 + 20499ms).empty(), "equip change bypassed settling after unavailability");
+		Require(equipment.TakeDue(nextRun, t0 + 20500ms) == onlyActor, "equip change did not restore an unavailable actor");
+
+		equipment.Ensure(nextRun, actor, true, t0 + 21s);
+		equipment.Changed(nextRun, actor, t0 + 22s);
+		equipment.Changed(nextRun, actor, t0 + 20s);
+		Require(equipment.TakeDue(nextRun, t0 + 23499ms).empty(), "older equip change shortened an existing deadline");
+		equipment.Changed(nextRun, actor, t0 + 23s);
+		equipment.Changed(nextRun, actor, t0 + 24s);
+		equipment.Changed(nextRun, actor, t0 + 25s);
+		Require(equipment.TakeDue(nextRun, t0 + 25999ms).empty(), "equip burst settled before the cap from Ensure");
+		Require(equipment.TakeDue(nextRun, t0 + 26s) == onlyActor, "equip burst did not cap at five seconds from Ensure");
+		std::cout << "A1 equip: settled baseline, burst cap, returning teammate, epoch and run transitions\n";
+	}
+
+	void PauseForKill(const char* a_mark)
+	{
+		std::osyncstream(std::cout) << a_mark << std::endl;
+		for (;;) {
+			std::this_thread::sleep_for(1s);
+		}
+	}
+
+	class CrashFile final : public RunFile
+	{
+	public:
+		explicit CrashFile(bool a_half) : _half(a_half) {}
+		std::uint32_t Open(const std::filesystem::path& a_path) override { return _file->Open(a_path); }
+		std::uint32_t Flush() override { return _file->Flush(); }
+		void Close() noexcept override { _file->Close(); }
+
+		std::uint32_t Append(std::string_view a_line) override
+		{
+			if (a_line.starts_with(R"({"k":"ev","seq":2,)")) {
+				if (_half) {
+					Require(_file->Append(a_line.substr(0, a_line.size() / 2)) == 0, "partial WriteFile failed");
+					PauseForKill("HALF");
+				}
+				PauseForKill("BLOCK");
+			}
+			return _file->Append(a_line);
+		}
+
+	private:
+		const bool _half;
+		std::unique_ptr<RunFile> _file{ MakeRunFile() };
+	};
+
+	void CrashChild(const std::filesystem::path& a_root, std::wstring_view a_mode)
+	{
+		auto file = a_mode == L"random" ? MakeRunFile() : std::make_unique<CrashFile>(a_mode == L"half");
+		Recorder recorder({ .root = a_root, .runtime = "crash-test" }, std::move(file));
+		recorder.NewGame();
+		for (unsigned i = 1; i <= 64; ++i) {
+			Require(EventAt(recorder, i) == i, "child dropped an event");
+			if (i % 4 == 0 || i == 2) {
+				recorder.Save([&](const Record& a_record) {
+					const auto decoded = Decode(kRecordVersion, a_record);
+					std::string message = "POINT " + PointText(decoded.head.point) + ' ';
+					for (const auto byte : a_record) {
+						message += std::format("{:02x}", std::to_integer<unsigned>(byte));
+					}
+					std::osyncstream(std::cout) << message << std::endl;
+					if (a_mode == L"save") {
+						PauseForKill("SAVE");
+					}
+					return true;
+				});
+			}
+			std::osyncstream(std::cout) << "EVENT " << i << std::endl;
+			std::this_thread::sleep_for(1ms);
+		}
+		PauseForKill("DONE");
+	}
+}
+
+int wmain(int argc, wchar_t* argv[])
+{
+	try {
+		if (argc == 4 && std::wstring_view(argv[1]) == L"--crash-child") {
+			CrashChild(argv[2], argv[3]);
+			return 1;
+		}
+		if (argc != 2) {
+			std::cerr << "usage: recorder_core_test <new store directory>\n";
+			return 1;
+		}
+		const std::filesystem::path root(argv[1]);
+		Require(std::filesystem::create_directories(root), "test output directory must be new");
+		std::ofstream points(root / "points.tsv");
+		Require(static_cast<bool>(points), "could not create point manifest");
+		Condition1State(root / "state");
+		Condition1Baseline(root / "baseline");
+		Condition1CompletedQuests(root / "completed-quests", points);
+		Condition3Queue(root / "queue", points);
+		Condition3BaselineRetry(root / "baseline-retry", points);
+		Condition3PolledCell(root / "polled-cell", points);
+		Condition4Failure(root, points, ERROR_DISK_FULL, "disk-full");
+		Condition4Failure(root, points, ERROR_ACCESS_DENIED, "access-denied");
+		Condition4Failure(root, points, ERROR_PATH_NOT_FOUND, "folder-deleted");
+		Condition4Schema(root / "future");
+		DetailQueueLimit(root / "detail-queue", points);
+		DetailBudget(root / "detail-budget", points);
+		BoundedGapSwitches(root / "gap-queue-oversize", points, GapReason::queue, Kind::external, GapReason::oversize);
+		BoundedGapSwitches(root / "gap-queue-budget", points, GapReason::queue, Kind::menu, GapReason::budget);
+		BoundedGapSwitches(root / "gap-budget-oversize", points, GapReason::budget, Kind::external, GapReason::oversize);
+		InvalidGapEnums(root / "invalid-gap-enums");
+		GapAcrossLoadAndRevert(root / "gap-revert-budget", Kind::menu, GapReason::budget);
+		GapAcrossLoadAndRevert(root / "gap-revert-oversize", Kind::external, GapReason::oversize);
+		SaveTiming(root / "save-timing");
+		ExternalPayloads(root / "external", points);
+		ExternalDepthAndNumbers(root / "external-depth-numbers");
+		ExternalSyntaxAndText(root / "external-syntax-text");
+		PublishRetry(root / "publish");
+		FormKeyMatchesFormat();
+		FileKeyCacheConcurrent();
+		FileKeyCacheFallback();
+		AppendQuotedMatchesQuote();
+		TravelOriginState();
+		EquipScheduleState();
+#if TN_MENU_TRACE
+		MenuTraceRecording(root / "menu-trace");
+#endif
+		return 0;
+	} catch (const std::exception& error) {
+		std::cerr << error.what() << '\n';
+		return 1;
+	}
+}
