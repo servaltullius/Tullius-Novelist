@@ -37,6 +37,9 @@ exists. The player key is `player`.
 | `skill` | low | `skill` (actor value enum), `value` (player's base value). |
 | `spell.learned` | critical | `spell`, `source`, and on AE `confidence`. The engine sends the event from `Actor::AddSpell` when it adds, or fails to add, a spell of type 0 or 9 to the player; another plugin can also send it directly. It is not necessarily a first-time learn. On SE (`source` `event`) `spell` is the event's spell. AE builds send an unwritten stack slot, so there (`source` `addedSpells`, `confidence` `inferred`) `spell` is the last entry of the player's added spells, which `AddSpell` appends just before sending. That entry is the previous spell if the append failed or the event came from elsewhere, can be a later spell if another event sink adds one while handling this event, and can be stale while another thread changes the array. Without a spell, `spell` is null and `unknown` is `noPlayer`, `empty`, `unreadable` (the last entry could not be copied), `null`, `notSpell` (not a live spell form: unreadable, unregistered or another form type), or `type` with `spellType`. |
 | `combat` | normal | `actor`, `target`, `state` (0 none, 1 combat, 2 searching). |
+| `damage` | detail or critical | `target`, `attacker` (entity or null), signed `reported`, `hpAfter`, `hpMax` (includes temporary modifiers). Health is read at hook entry. A valid player-side target hit by a supplied attacker that failed verification has `attacker: null` and `attackerUnverified: true`. For a call without an attacker outside the DoT interval, full health without a decrease from the preceding sample yields `ignored: true`. Other damage is critical with `bigHit: true` when `-reported / hpMax` reaches `BigHitPct`. Nonfinite inputs or nonpositive `hpMax` produce a detail row without `ignored` or `bigHit`. Nonfinite numbers appear as null. |
+| `damage.dot` | detail | `target`, `attacker` (entity or null), `ticks`, signed `total`, `minHpAfter`, `hpMax` (last tick), and `healthEffects`. With finite inputs and positive `hpMax`, damage strictly between −0.5 and 0 is grouped for each target and attacker pair in a 5-second window starting at the first tick. Each elapsed window replaces its tick-level damage rows. `attacker` is null when absent, unverified, or unavailable at polling time. Unverified sources have distinct windows by their hook address. At polling time, each health-related effect candidate has `effect`, `spell` (possibly null), `archetype`, `magnitude`, `detrimental`, `inactive`, `elapsed`, and `duration`. If the target has disappeared, `target` is null and the candidate list is empty. |
+| `crisis` | critical | `band` (50, 25 or 10), `hpAfter`, `hpMax`, `attacker` (possibly null). Player damage below a band's percentage of maximum health emits that band once, including DoT. The 500 ms player poll rearms bands at 55%, 30% and 15%, respectively, when no player damage was evaluated after the poll began sampling health. |
 | `item` | normal | `item`, signed `count`, `from`, `to`. Either end can be the player. |
 | `craft` | normal | `item`, raw type flags `f08`, `f09`, `f0a`, occupied `furniture` reference. |
 | `party` | normal | `current` and `loadedFormer` arrays, emitted when the sampled membership changes. Teammates enter the list when observed in location, combat, death, bleedout, equip or player inventory transfer events. Their form IDs remain eligible for polling within the run. |
@@ -47,6 +50,8 @@ exists. The player key is `player`.
 | `equip.snapshot` | normal | `actor`, `rightHand`, `leftHand`, `power`, `worn`, and `baseline`. A worn item has `key`, `name`, `type`, and may include `shown`, `health`, `slots`, `hand`, and `playable`. `worn` combines instances of the same base form into one item. It uses the first display name found for `shown` and the last health value found for `health`. Gear is sampled for the player and observed loaded teammates, then again after an equip burst settles for 1.5 seconds, with a 5-second cap on the scheduled time. An unavailable teammate is rescheduled when it becomes available again within the run. Book events are filtered out. |
 | `player.state` | low or normal | `what`, boolean `value`, and `baseline`. Sampled every 500 ms and written initially and on change. `killMove` and `godMode` are normal. `sneaking`, `mounted`, and `swimming` are low. |
 | `external` | critical | The validated UTF-8 JSON object from the SKSE ModEvent below. |
+
+Damage can pass the teammate filter once an event such as a location change adds the teammate to the run's known list and a poll publishes their loaded actor.
 
 Send `TulliusNovelist_Event` with `numArg=1.0` and a UTF-8 JSON object of up
 to 4,096 bytes in `strArg`. The engine interns the ModEvent name and `strArg`
@@ -85,6 +90,24 @@ without a reason are interpreted as `queue`. When the reason changes, the
 recorder queues the current gap if it fits within the byte limit. Otherwise
 it keeps accumulating drops in the current gap and sets its reason to `queue`.
 
+Below 25% of `QueueKB`, non-critical events and gap rows use the writer's
+periodic drain. The writer is notified after the queue lock is released for
+a run start or end, an enqueued save row, shutdown, a `critical` event, a
+queue-limit rejection, or an append that leaves the charged queue bytes at
+or above 25%. Its next wait expires at the earliest of the scheduled flush,
+the scheduled health report, and 50 ms from the start of the wait. A game
+crash or exit to desktop can therefore lose non-critical events that spent
+up to 50 ms waiting for an idle writer. Windows timer resolution and
+scheduling stretch this in practice: the core test measured 82 ms from
+enqueue to file for an ordinary event. Slow I/O can add latency. The periodic disk flush and the immediate flush on a save row
+still apply.
+
+The save callback writes the co-save cutoff and returns without waiting for
+the run file. The writer drains earlier events before it writes and flushes
+the save row. With periodic draining, more events can still be queued when
+the save arrives, extending the window in which a crash immediately after
+save can leave the co-save cutoff ahead of the last row in the run file.
+
 Timing values in `health.json` are process-wide microseconds. Percentiles
 use 1 µs buckets through 1024 µs, followed by doubling upper bounds. Counts
 and queue high-water mark are cumulative. `poll` times the periodic task.
@@ -94,6 +117,22 @@ microseconds. `saveUs` is sampled just before the recorder enqueues the save
 row, while the callback is still running. It includes the wait to reacquire
 the recorder mutex after the write. These fields are optional when reading
 older stores.
+
+In the release build, the `health.json` metric `damage` starts after the player
+and teammate address filter accepts the call and ends before the chained
+function runs. The measurement build writes one depth-zero trace row per hook
+call with a non-null target, starting before the filter and ending after recorder work, before
+calling the chained function. Calls that pass the address filter use
+`damage`. Fast returns from the address filter use `damage.skip`.
+
+The `damage` trace's `checkNs` measures attacker validation. In the `sub`
+object shared with menu traces, `entityCacheHits` and `entityCacheMisses` count
+entity lookups per traced call. `nameNs` includes the name pointer lookup and any
+name copy. `recordLockedNs` measures work under the recorder mutex after it is
+acquired, `recordPostNs` measures the unlock, and `notifyNs` measures the
+separate writer notification after the unlock. It is zero when the producer
+skips the notification. A menu trace's `woke` flag marks a notification
+after an append to a previously empty queue.
 
 The process-wide `statBaseline` field in `health.json` starts at `pending`.
 When the statistics baseline is implemented, `recorded` indicates that it was

@@ -1,64 +1,102 @@
 #include "GameData.h"
+#include "GameData.Number.h"
+#include "EntityCache.h"
 #include "FormKey.h"
 #include "Text.h"
 
-#include <cmath>
 #include <cstring>
 
 namespace recorder::plugin
 {
+	namespace
+	{
+		auto& g_entityCachePoll = *new EntityCachePoll(Clock::now());
+
+		bool TryCopyText(const char* a_pointer, std::size_t a_limit, std::string& a_text)
+		{
+#if TN_MENU_TRACE
+			if (auto* trace = g_menuTraceSignals) {
+				++trace->copyCount;
+			}
+			MenuSubTimer copy(&MenuTraceSignals::copyNs);
+#endif
+			const auto read = probe::text::CopyCString(a_pointer, a_limit, a_text);
+#if TN_MENU_TRACE
+			copy.Finish();
+#endif
+			if (read == probe::text::Read::unreadable || read == probe::text::Read::unterminated) {
+				return false;
+			}
+			if (read == probe::text::Read::tooLong) {
+				a_text.resize(probe::text::WithoutCutSequence(a_text).size());
+			}
+			return true;
+		}
+		struct FormKeyResult
+		{
+			std::string text;
+			bool fallback{};
+		};
+
+		FormKeyResult ReadKey(const RE::TESForm& a_form)
+		{
+#if TN_MENU_TRACE
+			MenuSubTimer format(&MenuTraceSignals::keyFormatNs);
+#endif
+			const auto id = a_form.GetFormID();
+			if (static_cast<const RE::TESForm*>(RE::PlayerCharacter::GetSingleton()) == &a_form) {
+				return { "player" };
+			}
+			if (a_form.IsDynamicForm()) {
+				return { FormKey("dyn", id, true) };
+			}
+			const auto* file = a_form.GetFile(0);
+			if (!file) {
+				return { FormKey("id", id, true), true };
+			}
+			// TESFile addresses and names stay valid until exit. Keep published prefixes alive
+			// even during static teardown, when sinks can still read them.
+			static auto& fileKeys = *new FileKeyCache<8192>;
+			const auto localId = a_form.GetLocalFormID();
+			std::string fallback;
+			const auto prefix = fileKeys.Get(file, fallback, [file] {
+#if TN_MENU_TRACE
+				MenuSubTimer fileTime(&MenuTraceSignals::keyFileNs, &MenuTraceSignals::keyFormatNs);
+#endif
+				const auto fileName = CopyText(file->fileName, sizeof(file->fileName));
+#if TN_MENU_TRACE
+				fileTime.Finish();
+#endif
+				return probe::text::KeyText(fileName);
+			});
+			return { FormKey(prefix, localId), prefix.empty() };
+		}
+	}
+
 	std::string Key(const RE::TESForm& a_form)
 	{
-#if TN_MENU_TRACE
-		MenuSubTimer format(&MenuTraceSignals::keyFormatNs);
-#endif
-		const auto id = a_form.GetFormID();
-		if (static_cast<const RE::TESForm*>(RE::PlayerCharacter::GetSingleton()) == &a_form) {
-			return "player";
+		return ReadKey(a_form).text;
+	}
+
+	void ExpireEntityCachePeriodically()
+	{
+		g_entityCachePoll.ExpirePeriodically(Clock::now());
+	}
+
+	void SamplePlayerName(const RE::PlayerCharacter& a_player)
+	{
+		const auto* name = a_player.GetName();
+		std::string text;
+		if (TryCopyText(name, kTextLimit, text)) {
+			g_entityCachePoll.ObservePlayerName(name, std::move(text));
 		}
-		if (a_form.IsDynamicForm()) {
-			return FormKey("dyn", id, true);
-		}
-		const auto* file = a_form.GetFile(0);
-		if (!file) {
-			return FormKey("id", id, true);
-		}
-		// TESFile addresses and names stay valid until exit. Keep published prefixes alive
-		// even during static teardown, when sinks can still read them.
-		static auto& fileKeys = *new FileKeyCache<8192>;
-		const auto localId = a_form.GetLocalFormID();
-		std::string fallback;
-		const auto prefix = fileKeys.Get(file, fallback, [file] {
-#if TN_MENU_TRACE
-			MenuSubTimer fileTime(&MenuTraceSignals::keyFileNs, &MenuTraceSignals::keyFormatNs);
-#endif
-			const auto fileName = CopyText(file->fileName, sizeof(file->fileName));
-#if TN_MENU_TRACE
-			fileTime.Finish();
-#endif
-			return probe::text::KeyText(fileName);
-		});
-		return FormKey(prefix, localId);
 	}
 
 	std::string CopyText(const char* a_pointer, std::size_t a_limit)
 	{
 		std::string text;
-#if TN_MENU_TRACE
-		if (auto* trace = g_menuTraceSignals) {
-			++trace->copyCount;
-		}
-		MenuSubTimer copy(&MenuTraceSignals::copyNs);
-#endif
-		const auto read = probe::text::CopyCString(a_pointer, a_limit, text);
-#if TN_MENU_TRACE
-		copy.Finish();
-#endif
-		if (read == probe::text::Read::unreadable || read == probe::text::Read::unterminated) {
+		if (!TryCopyText(a_pointer, a_limit, text)) {
 			return {};
-		}
-		if (read == probe::text::Read::tooLong) {
-			text.resize(probe::text::WithoutCutSequence(text).size());
 		}
 		return text;
 	}
@@ -110,27 +148,54 @@ namespace recorder::plugin
 	{
 #if TN_MENU_TRACE
 		MenuSubTimer entity(&MenuTraceSignals::entityNs);
-		if (auto* trace = g_menuTraceSignals) {
+		auto* trace = g_menuTraceSignals;
+		if (trace) {
 			++trace->entityCount;
 		}
 #endif
-		auto key = Key(a_form);
-		if (const auto* actor = a_form.As<RE::Actor>(); actor && key != "player") {
-			if (const auto* base = actor->GetActorBase()) {
-				key = std::format("ref={};base={}", key, Key(*base));
-			}
-		}
+		thread_local EntityCache<128> cache;
+		const auto generation = EntityCacheGeneration();
+		const auto* actor = a_form.As<RE::Actor>();
+		const auto* base = actor ? actor->GetActorBase() : nullptr;
 		const auto* ref = a_form.AsReference();
 #if TN_MENU_TRACE
-		Object body;
-		body.Text("key", key);
-		MenuSubTimer name(&MenuTraceSignals::nameNs);
-		const auto text = CopyText(ref ? ref->GetName() : a_form.GetName());
-		name.Finish();
-		return body.Text("name", text).Finish();
-#else
-		return Object{}.Text("key", key).Text("name", CopyText(ref ? ref->GetName() : a_form.GetName())).Finish();
+		MenuSubTimer nameLookup(&MenuTraceSignals::nameNs);
 #endif
+		const auto* name = ref ? ref->GetName() : a_form.GetName();
+#if TN_MENU_TRACE
+		nameLookup.Finish();
+#endif
+		const EntityIdentity identity{ &a_form, a_form.GetFormID(), base ? base->GetFormID() : 0, base, name, generation };
+		if (const auto* cached = cache.Find(identity)) {
+#if TN_MENU_TRACE
+			if (trace) {
+				++trace->entityCacheHits;
+			}
+#endif
+			return *cached;
+		}
+#if TN_MENU_TRACE
+		if (trace) {
+			++trace->entityCacheMisses;
+		}
+#endif
+		auto key = ReadKey(a_form);
+		if (base && key.text != "player") {
+			const auto baseKey = ReadKey(*base);
+			key.text = std::format("ref={};base={}", key.text, baseKey.text);
+			key.fallback |= baseKey.fallback;
+		}
+#if TN_MENU_TRACE
+		MenuSubTimer nameCopy(&MenuTraceSignals::nameNs);
+#endif
+		std::string text;
+		const bool copied = TryCopyText(name, kTextLimit, text);
+#if TN_MENU_TRACE
+		nameCopy.Finish();
+#endif
+		auto json = FormatEntity(key.text, copied ? std::string_view(text) : std::string_view{});
+		cache.Store(identity, json, copied, key.fallback);
+		return json;
 	}
 
 	double GameDays()
@@ -182,11 +247,8 @@ namespace recorder::plugin
 
 	Object& Object::Number(std::string_view a_key, double a_value)
 	{
-		if (!std::isfinite(a_value)) {
-			return Raw(a_key, "null");
-		}
 		Field(a_key);
-		std::format_to(std::back_inserter(_json), "{}", a_value);
+		AppendJsonNumber(_json, a_value);
 		return *this;
 	}
 

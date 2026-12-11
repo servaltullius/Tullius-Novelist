@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sys
 
-from menu_trace import TRACE_TAIL_NOTE, is_preempted, nearest_rank, preemption_times
+from menu_trace import CACHE_FIELDS, SUB_FIELDS, TRACE_TAIL_NOTE, is_preempted, nearest_rank, preemption_times
 
 
 EXCLUDED = "측정 제외는 파일 쓰기 스레드입니다."
@@ -15,15 +15,48 @@ METRIC_COST_NOTE = "metric별 기록기 몫은 중첩 자식 시간을 포함하
 EXCLUDED_LABEL = "제외(원본 함수 구간, 그 안의 콜백과 하위 호출 포함)"
 DROP_WINDOW_UNCOVERED = "유실 확인 불가: 구간 끝 뒤 상태 줄 없음"
 DROP_STATUS_ORDER = "유실 확인 불가: 상태 줄 QPC 역순"
+DAMAGE_STAGES = ("filterNs", "observeNs", "checkNs", "healthNs", "evaluateNs", "bodyNs", "recordNs")
 
 
-def distribution(values):
+def distribution(values, *, percentiles=(50, 99), suffix="Ns"):
     ordered = sorted(values)
     n = len(ordered)
     if not n:
         return None
-    return dict(n=n, p50Ns=ordered[nearest_rank(n, 50) - 1],
-                p99Ns=ordered[nearest_rank(n, 99) - 1], maxNs=ordered[-1])
+    result = {"n": n}
+    for percentile in percentiles:
+        result[f"p{percentile}{suffix}"] = ordered[nearest_rank(n, percentile) - 1]
+    result[f"max{suffix}"] = ordered[-1]
+    return result
+
+
+def damage_stage_stats(rows, preempted, judged):
+    groups = defaultdict(lambda: defaultdict(list))
+    for row, hit, ok in zip(rows, preempted, judged):
+        if "recordAttempted" not in row:
+            continue  # Older traces have only the total hook time.
+        attempted = row["recordAttempted"]
+        sub = row["sub"]
+        if type(attempted) is not bool or not isinstance(sub, dict):
+            raise ValueError("잘못된 damage recordAttempted 또는 sub")
+        fields = [(field, row[field]) for field in DAMAGE_STAGES]
+        fields.extend((f"sub.{field}", sub[field]) for field in SUB_FIELDS)
+        fields.extend((f"sub.{field}", sub[field]) for field in CACHE_FIELDS if field in sub)
+        if any(type(value) is not int for _, value in fields):
+            raise ValueError("잘못된 damage 단계 시간 또는 횟수")
+        group = groups["recordAttempted" if attempted else "noRecordAttempt"]
+        hook_ns = row["durNs"] - row["excludedNs"]
+        group["hookNs"].append(hook_ns)
+        steady = group["steadyHookNs"]
+        # Without cycles the call cannot be judged, so it stays out of the steady figure.
+        if ok and not hit:
+            steady.append(hook_ns)
+        for field, value in fields:
+            group[field].append(value)
+    return {
+        name: {field: distribution(samples, percentiles=(50, 90, 99), suffix="") for field, samples in group.items()}
+        for name, group in groups.items()
+    }
 
 
 def read_trace(path):
@@ -176,12 +209,15 @@ def summarize(path, window=None):
     for row in calls:
         groups[row["metric"]].append(row)
     metrics = {}
+    damage = {}
     known_metrics = set(header.get("metrics", ())) | groups.keys()
     for metric in sorted(known_metrics):
         rows = groups[metric]
         bounds = [preemption_times(row["durNs"], row["durNs"], row["cycles"], header["tscHz"])[1]
                   for row in rows]
         preempted = [is_preempted(row["durNs"], bound) for row, bound in zip(rows, bounds)]
+        if metric == "damage":
+            damage = damage_stage_stats(rows, preempted, [bound is not None for bound in bounds])
         metrics[metric] = dict(
             n=len(rows), recorder=distribution(row["durNs"] - row["excludedNs"] for row in rows),
             # 9.10: the steady figure leaves out calls the analyzer judges preempted.
@@ -199,11 +235,14 @@ def summarize(path, window=None):
         frame_report.update(recorderPerFrame=None, recorderFrameReason=drop_reason)
     start, end = window if window is not None else file_qpc_bounds(header, all_calls, markers, statuses)
     seconds = (end - start) / qpc_hz if start is not None else None
-    return dict(path=str(path), mode=header["mode"], runtime=header["runtime"], frameHook=header["frameHook"],
-                excluded=EXCLUDED, metrics=metrics, **frame_report,
-                window=window, windowSeconds=seconds, windowNote="구간 미지정" if window is None else None,
-                callDrops=dropped, callDropScope=drop_scope, callDropReason=drop_reason,
-                status=statuses[-1] if statuses else None, truncatedTail=truncated_tail)
+    report = dict(path=str(path), mode=header["mode"], runtime=header["runtime"], frameHook=header["frameHook"],
+                  excluded=EXCLUDED, metrics=metrics, **frame_report,
+                  window=window, windowSeconds=seconds, windowNote="구간 미지정" if window is None else None,
+                  callDrops=dropped, callDropScope=drop_scope, callDropReason=drop_reason,
+                  status=statuses[-1] if statuses else None, truncatedTail=truncated_tail)
+    if damage:
+        report["damageStages"] = damage
+    return report
 
 
 def compare(baseline, recorder):
@@ -275,6 +314,29 @@ def print_source(report):
         print("파일 끝의 미완성 줄을 제외했습니다.")
 
 
+def print_damage_stages(groups):
+    paths = (("recordAttempted", "RecordEvent 호출"), ("noRecordAttempt", "RecordEvent 미호출"))
+    for name, label in paths:
+        if name not in groups:
+            continue
+        fields = groups[name]
+        print(f"\ndamage 단계 ({label}, n={fields['hookNs']['n']})")
+        print(f"{'단계':<24} {'단위':<5} {'p50':>10} {'p90':>10} {'p99':>10} {'max':>10}")
+        for field, stats in fields.items():
+            if stats is None:
+                print(f"{field:<24} 선점 제외, n=0")
+                continue
+            timed = field.endswith("Ns")
+            divisor, unit = (1000, "µs") if timed else (1, "회")
+            columns = "".join(f"{stats[key] / divisor:>10.3f}" for key in ("p50", "p90", "p99", "max"))
+            note = "  알림 생략 표본은 0" if field == "sub.notifyNs" else ""
+            if field == "steadyHookNs":
+                note = f"  선점 제외, 판정한 표본 n={stats['n']}/{fields['hookNs']['n']}"
+            print(f"{field:<24} {unit:<5}{columns}{note}")
+    if groups:
+        print()
+
+
 def print_report(report):
     print_source(report)
     if not report["metrics"]:
@@ -293,6 +355,7 @@ def print_report(report):
         print(f"{metric} n={stats['n']} 기록기 (µs) {values(stats['recorder'], 1000)} "
               f"| 선점 뺌 (µs) {steady_text} | {EXCLUDED_LABEL} (µs) {excluded_text} "
               f"| 선점 {preemption} | noCycles={stats['noCycles']}")
+    print_damage_stages(report.get("damageStages", {}))
     print_frames(report)
     total = report["recorderPerFrame"]
     if total:

@@ -1,4 +1,5 @@
 #include "World.h"
+#include "DamageHook.h"
 #include "GameData.h"
 
 #include <algorithm>
@@ -258,6 +259,15 @@ namespace recorder::plugin
 				return;
 			}
 			g_scene.nextPlayer = a_now + 500ms;
+
+			SamplePlayerName(a_player);
+			if (a_recorder.Hooks().damageHook) {
+				constexpr auto health = RE::ActorValue::kHealth;
+				auto& damageState = damage::State();
+				const auto revision = damageState.CrisisRevision();
+				damageState.Recover(a_observed, revision, a_player.AsActorValueOwner()->GetActorValue(health),
+					a_player.GetActorValueMax(health));
+			}
 
 			constexpr std::array what{ "sneaking", "mounted", "swimming", "killMove", "godMode" };
 			const std::array values{ a_player.IsSneaking(), a_player.IsOnMount(), a_player.AsActorState()->IsSwimming(),

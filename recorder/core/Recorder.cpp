@@ -1,4 +1,5 @@
 #include "Recorder.h"
+#include "EntityCache.h"
 #include "Text.h"
 
 #include <algorithm>
@@ -43,50 +44,80 @@ namespace recorder
 			lock.lock();
 			return lock;
 		}
-
-		class RecordEventTrace
-		{
-		public:
-			RecordEventTrace() noexcept
-			{
-				if (_trace) {
-					_started = Clock::now();
-				}
-			}
-
-			void Lock(std::mutex& a_mutex)
-			{
-				const auto beforeLock = _trace ? Clock::now() : Clock::time_point{};
-				_lock = LockForMenuTrace(a_mutex);
-				if (_trace) {
-					_locked = Clock::now();
-					_trace->recordPreNs += MenuTraceNs(beforeLock - _started);
-					_trace->recordLockNs += MenuTraceNs(_locked - beforeLock);
-					_notifyBefore = _trace->notifyNs;
-				}
-			}
-
-			~RecordEventTrace()
-			{
-				if (_trace && _lock.owns_lock()) {
-					const auto beforeUnlock = Clock::now();
-					_lock.unlock();
-					const auto afterUnlock = Clock::now();
-					_trace->recordLockedNs += MenuTraceNs(beforeUnlock - _locked) -
-						(_trace->notifyNs - _notifyBefore);
-					_trace->recordPostNs += MenuTraceNs(afterUnlock - beforeUnlock);
-				}
-			}
-
-		private:
-			MenuTraceSignals* _trace{ g_menuTraceSignals };
-			std::unique_lock<std::mutex> _lock;
-			Clock::time_point _started;
-			Clock::time_point _locked;
-			std::int64_t _notifyBefore{};
-		};
 	}
 #endif
+
+	class Recorder::QueueLock
+	{
+	public:
+#if TN_MENU_TRACE
+		explicit QueueLock(Recorder& a_recorder, std::optional<Clock::time_point> a_recordStarted = {}) :
+			_recorder(a_recorder)
+		{
+			const auto beforeLock = a_recordStarted ? Clock::now() : Clock::time_point{};
+			_lock = a_recordStarted ? LockForMenuTrace(_recorder._mutex) : std::unique_lock(_recorder._mutex);
+			if (a_recordStarted) {
+				_recordLocked = Clock::now();
+				_trace->recordPreNs += MenuTraceNs(beforeLock - *a_recordStarted);
+				_trace->recordLockNs += MenuTraceNs(_recordLocked - beforeLock);
+			}
+			_initialSize = _recorder._queue.size();
+		}
+#else
+		explicit QueueLock(Recorder& a_recorder) :
+			_recorder(a_recorder), _lock(_recorder._mutex), _initialSize(_recorder._queue.size())
+		{}
+#endif
+
+		~QueueLock()
+		{
+			// Producers append any gaps before the event or control entry.
+			const bool queued = _recorder._queue.size() != _initialSize;
+			bool notify = _notifyWriter || _recorder._closing;
+			if (queued && !notify) {
+				const auto& last = _recorder._queue.back().entry;
+				notify = _recorder._queuedBytes >= _recorder._options.queueBytes / 4 ||
+					std::holds_alternative<Run>(last) || std::holds_alternative<End>(last) ||
+					std::holds_alternative<PendingSave>(last);
+			}
+#if TN_MENU_TRACE
+			if (_trace && notify && queued && _initialSize == 0) {
+				_trace->woke = true;
+			}
+			const auto beforeUnlock = _recordLocked != Clock::time_point{} ? Clock::now() : Clock::time_point{};
+#endif
+			_lock.unlock();
+#if TN_MENU_TRACE
+			if (beforeUnlock != Clock::time_point{}) {
+				const auto afterUnlock = Clock::now();
+				_trace->recordLockedNs += MenuTraceNs(beforeUnlock - _recordLocked);
+				_trace->recordPostNs += MenuTraceNs(afterUnlock - beforeUnlock);
+			}
+#endif
+			if (notify) {
+#if TN_MENU_TRACE
+				if (_trace) {
+					using Notification = MenuTraceSignals::WriterNotification;
+					_trace->writerNotification = _lock.owns_lock() ? Notification::locked : Notification::unlocked;
+				}
+				MenuSubTimer timer(&MenuTraceSignals::notifyNs);
+#endif
+				_recorder._ready.notify_one();
+			}
+		}
+
+		void NotifyWriter() noexcept { _notifyWriter = true; }
+
+	private:
+		Recorder& _recorder;
+		std::unique_lock<std::mutex> _lock;
+		std::size_t _initialSize;
+		bool _notifyWriter{};
+#if TN_MENU_TRACE
+		MenuTraceSignals* _trace{ g_menuTraceSignals };
+		Clock::time_point _recordLocked{};
+#endif
+	};
 
 	Recorder::Recorder(Options a_options, std::unique_ptr<RunFile> a_file) :
 		_options(std::move(a_options)), _store(_options.root, std::move(a_file), _status),
@@ -96,11 +127,10 @@ namespace recorder
 	Recorder::~Recorder()
 	{
 		{
-			std::lock_guard lock(_mutex);
+			QueueLock lock(*this);
 			FlushGapLocked();
 			_closing = true;
 		}
-		_ready.notify_one();
 		_writer.join();
 		delete _adapters.load(std::memory_order_relaxed);
 	}
@@ -119,13 +149,15 @@ namespace recorder
 		std::lock_guard lock(_mutex);
 		_loading = true;
 		++_epoch;
+		InvalidateEntityCache();
 		_candidate = {};
 	}
 
 	void Recorder::Revert()
 	{
-		std::lock_guard lock(_mutex);
+		QueueLock lock(*this);
 		EndLocked(Reason::revert);
+		InvalidateEntityCache();
 	}
 
 	void Recorder::Load(Candidate a_candidate)
@@ -140,13 +172,14 @@ namespace recorder
 			std::lock_guard lock(_mutex);
 			_loading = false;
 			++_epoch;
+			InvalidateEntityCache();
 			_candidate = {};
 			return;
 		}
 		const auto run = NewId();
 		const auto character = NewId();
 		const auto now = std::chrono::system_clock::now();
-		std::lock_guard lock(_mutex);
+		QueueLock lock(*this);
 		EndLocked(Reason::load);
 		BeginLocked(Start::load, _candidate, run, character, now);
 		_loading = false;
@@ -158,7 +191,7 @@ namespace recorder
 		const auto run = NewId();
 		const auto character = NewId();
 		const auto now = std::chrono::system_clock::now();
-		std::lock_guard lock(_mutex);
+		QueueLock lock(*this);
 		EndLocked(Reason::newGame);
 		BeginLocked(Start::newGame, {}, run, character, now);
 		_loading = false;
@@ -173,7 +206,7 @@ namespace recorder
 		const auto run = NewId();
 		const auto character = NewId();
 		const auto now = std::chrono::system_clock::now();
-		std::lock_guard lock(_mutex);
+		QueueLock lock(*this);
 		if (!_run && !_loading && a_epoch == _epoch) {
 			BeginLocked(Start::coc, {}, run, character, now);
 			return true;
@@ -234,6 +267,7 @@ namespace recorder
 		_detailAccepted.clear();
 		++_epoch;
 		_saveName.reset();
+		InvalidateEntityCache();
 	}
 
 	void Recorder::EndLocked(Reason a_reason)
@@ -250,19 +284,9 @@ namespace recorder
 	void Recorder::EnqueueLocked(Entry a_entry, std::size_t a_extraBytes)
 	{
 		const auto bytes = kItemBytes + a_extraBytes;
-#if TN_MENU_TRACE
-		const bool wasEmpty = g_menuTraceSignals && _queue.empty();
-#endif
 		_queue.push_back({ std::move(a_entry), bytes });
 		_queuedBytes += bytes;
 		_queuePeak.store(std::max(_queuedBytes, _queuePeak.load(std::memory_order_relaxed)), std::memory_order_relaxed);
-#if TN_MENU_TRACE
-		if (wasEmpty) {
-			g_menuTraceSignals->woke = true;
-		}
-		MenuSubTimer notify(&MenuTraceSignals::notifyNs);
-#endif
-		_ready.notify_one();
 	}
 
 	void Recorder::FlushGapLocked()
@@ -298,7 +322,7 @@ namespace recorder
 			a_reason < GapReason::queue || a_reason > GapReason::oversize) {
 			return;
 		}
-		std::lock_guard lock(_mutex);
+		QueueLock lock(*this);
 		if (_run && !_loading && a_epoch == _epoch) {
 			RecordGapLocked(a_kind, a_reason);
 		}
@@ -308,7 +332,7 @@ namespace recorder
 		BaselinePhase a_baselinePhase)
 	{
 #if TN_MENU_TRACE
-		RecordEventTrace trace;
+		const auto started = g_menuTraceSignals ? std::optional(Clock::now()) : std::nullopt;
 #endif
 		const auto isBaseline = a_event.kind == Kind::baseline;
 		const auto textBytes = a_event.body.capacity() + 1;
@@ -318,9 +342,9 @@ namespace recorder
 		const auto share = tenths.at(static_cast<std::size_t>(priority));
 		const auto limit = (max / 10) * share + (max % 10) * share / 10;
 #if TN_MENU_TRACE
-		trace.Lock(_mutex);
+		QueueLock lock(*this, started);
 #else
-		std::lock_guard lock(_mutex);
+		QueueLock lock(*this);
 #endif
 		if (!_run || _loading || a_epoch != _epoch ||
 			(isBaseline && (_run->baseline || a_baselinePhase != _run->baselinePhase))) {
@@ -330,6 +354,7 @@ namespace recorder
 		const auto cost = kItemBytes + textBytes + (_gap.first ? kGapBytes : 0);
 		if (cost > limit || _queuedBytes > limit - cost) {
 			RecordGapLocked(a_event.kind, GapReason::queue);
+			lock.NotifyWriter();
 			return std::nullopt;
 		}
 
@@ -362,6 +387,9 @@ namespace recorder
 		}
 		last = seq;
 		_run->baseline |= isBaseline;
+		if (priority == Class::critical) {
+			lock.NotifyWriter();
+		}
 		return seq;
 	}
 
@@ -382,7 +410,7 @@ namespace recorder
 	std::optional<Recorder::PendingSave> Recorder::CaptureSave()
 	{
 		const auto now = std::chrono::system_clock::now();
-		std::lock_guard lock(_mutex);
+		QueueLock lock(*this);
 		if (!_run) {
 			return std::nullopt;
 		}
@@ -392,7 +420,7 @@ namespace recorder
 
 	void Recorder::CompleteSave(PendingSave a_save, Clock::time_point a_started, double a_writeUs)
 	{
-		std::lock_guard lock(_mutex);
+		QueueLock lock(*this);
 		const auto elapsed = Clock::now() - a_started;
 		a_save.saveUs = std::chrono::duration<double, std::micro>(elapsed).count();
 		a_save.writeUs = a_writeUs;
@@ -545,7 +573,8 @@ namespace recorder
 		for (;;) {
 			{
 				std::unique_lock lock(_mutex);
-				_ready.wait_until(lock, std::min(flushAt, healthAt), [this] { return _closing || !_queue.empty(); });
+				const auto wakeAt = std::min({ flushAt, healthAt, Clock::now() + _options.writerWait });
+				_ready.wait_until(lock, wakeAt, [this] { return _closing || !_queue.empty(); });
 				if (_closing && _queue.empty()) {
 					break;
 				}

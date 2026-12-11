@@ -825,6 +825,24 @@ def trace_report_output(root):
     report = summarize(rank)
     if report["metrics"]["rank"]["recorder"] != dict(n=100, p50Ns=50, p99Ns=99, maxNs=100):
         raise ValueError(f"trace percentile rank mismatch: {report}")
+    damage_metrics = ["damage", "damage.skip"]
+    damage_calls = [call("damage", 103, 23_000), call("damage", 104, 19_000),
+                    call("damage.skip", 105, 2_000), call("damage.skip", 106, 1_000)]
+    damage_trace = write("damage-paths", [frame(100, 1), *damage_calls, frame(116, 2), status(117)],
+                         metrics=damage_metrics)
+    damage_report = summarize(damage_trace)
+    paths = damage_report["metrics"]
+    if list(paths) != damage_metrics:
+        raise ValueError(f"damage trace paths must be grouped separately: {paths}")
+    for metric, p99 in (("damage", 23_000), ("damage.skip", 2_000)):
+        if paths[metric]["n"] != 2 or paths[metric]["recorder"]["p99Ns"] != p99:
+            raise ValueError(f"wrong {metric} sample count or p99: {paths[metric]}")
+    if damage_report["recorderPerFrame"]["p99Ns"] != 45_000:
+        raise ValueError(f"damage paths did not contribute exactly once: {damage_report}")
+    no_skip = write("damage-no-skip", damage_calls[:2], metrics=damage_metrics)
+    if "damage.skip n=0 판정 불가" not in command([*argv, no_skip], quiet=True):
+        raise ValueError("trace report omitted the zero-sample damage.skip metric")
+    print("U1 B trace report: damage n=2 p99=23 us, damage.skip n=2 p99=2 us, frame total=45 us, zero samples shown")
     for path, reason in ((empty, "프레임 표식 없음"), (one_frame_marker, "프레임 표식 1개")):
         output = command([*argv, path], quiet=True)
         if not all(value in output for value in ("save n=0 판정 불가", "프레임 시간 판정 불가", reason, "writeRecord")):

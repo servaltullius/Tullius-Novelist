@@ -83,11 +83,11 @@ namespace recorder::trace
 	class Nesting
 	{
 	public:
-		explicit Nesting(bool a_enabled) noexcept : _enabled(a_enabled)
+		explicit Nesting(bool a_enabled, bool a_root = false) noexcept : _enabled(a_enabled), _root(a_root)
 		{
 			if (_enabled) {
 				_parent = std::exchange(_current, this);
-				_depth = _parent ? _parent->_depth + 1 : 0;
+				_depth = _parent && !_root ? _parent->_depth + 1 : 0;
 			}
 		}
 
@@ -95,7 +95,7 @@ namespace recorder::trace
 		{
 			if (_enabled) {
 				_current = _parent;
-				if (_parent) {
+				if (_parent && !_root) {
 					// The parent includes this call's interval. Carry exclusions up to
 					// depth zero so an original function and its callbacks aren't counted twice.
 					_parent->_excludedQpc += _excludedQpc;
@@ -109,6 +109,13 @@ namespace recorder::trace
 		std::uint32_t Depth() const noexcept { return _depth; }
 		std::int64_t ExcludedQpc() const noexcept { return _excludedQpc; }
 
+		void ExcludeRootFromParent(std::int64_t a_elapsed) noexcept
+		{
+			if (_root && _parent) {
+				_parent->_excludedQpc += a_elapsed;
+			}
+		}
+
 	private:
 		template <std::int64_t (*ReadQpc)() noexcept>
 		friend class Excluded;
@@ -118,6 +125,7 @@ namespace recorder::trace
 		std::int64_t _excludedQpc{};
 		std::uint32_t _depth{};
 		bool _enabled;
+		bool _root;
 	};
 
 	template <std::int64_t (*ReadQpc)() noexcept>

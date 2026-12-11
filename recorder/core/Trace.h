@@ -18,6 +18,41 @@ namespace recorder
 		bool emitted{};
 	};
 
+	struct DamageTraceSample
+	{
+		MenuTraceSignals sub;
+		std::int64_t filterNs{};
+		std::int64_t observeNs{};
+		std::int64_t checkNs{};
+		std::int64_t healthNs{};
+		std::int64_t evaluateNs{};
+		std::int64_t recordNs{};
+		bool recordAttempted{};
+	};
+
+	class DamageStageTimer
+	{
+	public:
+		DamageStageTimer(DamageTraceSample* a_sample, std::int64_t DamageTraceSample::* a_stage) noexcept :
+			_counter(a_sample ? &(a_sample->*a_stage) : nullptr),
+			_started(_counter ? Clock::now() : Clock::time_point{})
+		{}
+
+		~DamageStageTimer() { Finish(); }
+
+		void Finish() noexcept
+		{
+			if (_counter) {
+				*_counter += MenuTraceNs(Clock::now() - _started);
+				_counter = nullptr;
+			}
+		}
+
+	private:
+		std::int64_t* _counter;
+		Clock::time_point _started;
+	};
+
 	struct TraceRow
 	{
 		std::string_view metric;  // Empty for a frame marker.
@@ -30,7 +65,7 @@ namespace recorder
 		std::uint32_t cpu0{};
 		std::uint32_t cpu1{};
 		std::uint32_t depth{};
-		MenuTraceSample menu;
+		std::variant<std::monostate, MenuTraceSample, DamageTraceSample> detail;
 	};
 
 	inline constexpr std::size_t kTraceCapacity = 131072;
@@ -52,31 +87,36 @@ namespace recorder
 	std::string_view TraceMetricName(Metric a_metric) noexcept;
 	void SetTraceCalls(TraceCapture* a_capture) noexcept;
 	void TraceFrame(TraceCapture& a_capture) noexcept;
-
-	using TraceExcluded = trace::Excluded<TraceQpc>;
+	DamageTraceSample* ActiveDamageTrace() noexcept;
+	void AppendTraceSub(std::string& a_row, const MenuTraceSignals& a_sub);
+	void AppendDamageTrace(std::string& a_row, const DamageTraceSample& a_damage);
 
 	class TraceCall
 	{
 	public:
 		TraceCall() noexcept = default;
 		explicit TraceCall(Metric a_metric) noexcept;
-		explicit TraceCall(std::string_view a_metric) noexcept; // Metric names must have static lifetime.
+		// A root contributes its own interval to frame totals even inside another call.
+		explicit TraceCall(std::string_view a_metric, bool a_root = false) noexcept;
 		~TraceCall();
 
 		TraceCall(const TraceCall&) = delete;
 		TraceCall& operator=(const TraceCall&) = delete;
 
 		MenuTraceSample* Menu() const noexcept { return _menu; }
+		void MarkDamageRelevant() noexcept;
 
 	private:
 		TraceCapture* _capture{};
-		trace::Nesting _nesting{ _capture != nullptr };
 		TraceBuffer::Slot* _slot{};
+		trace::Nesting _nesting{ _capture != nullptr };
 		MenuTraceSample* _menu{};
-		MenuTraceSignals* _previousMenu{};
+		MenuTraceSignals* _previousSub{};
+		DamageTraceSample* _previousDamage{};
 		std::uint64_t _cyclesStart{};
 		bool _cyclesValid{};
-		bool _menuCall{};
+		bool _damageCall{};
+		bool _subCall{};
 	};
 }
 #endif

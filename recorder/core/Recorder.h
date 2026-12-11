@@ -51,11 +51,16 @@ namespace recorder
 
 	struct MenuTraceSignals
 	{
+		enum class WriterNotification { none, locked, unlocked };
+
 		MenuPhase phase{ MenuPhase::count };
 		unsigned contendedPhases{};
 		bool woke{};
+		WriterNotification writerNotification{};
 		std::int64_t entityNs{};
 		std::uint64_t entityCount{};
+		std::uint64_t entityCacheHits{};
+		std::uint64_t entityCacheMisses{};
 		std::int64_t keyFileNs{};
 		std::int64_t keyFormatNs{};
 		std::int64_t nameNs{};
@@ -134,6 +139,7 @@ namespace recorder
 		Clock::time_point started{ Clock::now() };
 		std::size_t detailPerSec{ 200 };
 		HookSettings hooks{};
+		std::chrono::milliseconds writerWait{ 50 };
 	};
 
 	class Recorder
@@ -210,6 +216,7 @@ namespace recorder
 
 	private:
 		friend struct RecorderTestAccess;
+		class QueueLock;
 		using WallTime = std::chrono::system_clock::time_point;
 
 		struct Run

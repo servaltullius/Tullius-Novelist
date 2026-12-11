@@ -181,7 +181,7 @@ namespace recorder::plugin
 					metrics += Quote(TraceMetricName(static_cast<Metric>(i)));
 					metrics += ',';
 				}
-				metrics += R"("load","revert")";
+				metrics += R"("load","revert","damage.skip")";
 			}
 			return std::format(
 				R"({{"type":"header","schema":1,"pid":{},"startedUtc":"{:%FT%T}Z","startedQpc":{},)"
@@ -195,7 +195,7 @@ namespace recorder::plugin
 
 		void AppendMenu(std::string& a_row, const Trace& a_trace, const TraceRow& a_sample)
 		{
-			const auto& menu = a_sample.menu;
+			const auto& menu = std::get<MenuTraceSample>(a_sample.detail);
 			std::string name;
 			if (!menu.name.empty()) {
 				name = Quote(menu.name);
@@ -225,16 +225,10 @@ namespace recorder::plugin
 					lockStages += Quote(phaseNames[i]);
 				}
 			}
-			const auto& sub = menu.signals;
 			a_row += std::format(
-				R"(,"woke":{},"contended":{},"lockStages":[{}],"sub":{{)"
-				R"("entityNs":{},"entityCount":{},"keyFileNs":{},"keyFormatNs":{},"nameNs":{},)"
-				R"("copyCount":{},"copyNs":{},"emitBodyNs":{},"gameDaysNs":{},)"
-				R"("recordPreNs":{},"recordLockNs":{},"recordLockedNs":{},"notifyNs":{},"recordPostNs":{}}})",
-				sub.woke, sub.contendedPhases != 0, lockStages,
-				sub.entityNs, sub.entityCount, sub.keyFileNs, sub.keyFormatNs, sub.nameNs,
-				sub.copyCount, sub.copyNs, sub.emitBodyNs, sub.gameDaysNs,
-				sub.recordPreNs, sub.recordLockNs, sub.recordLockedNs, sub.notifyNs, sub.recordPostNs);
+				R"(,"woke":{},"contended":{},"lockStages":[{}])",
+				menu.signals.woke, menu.signals.contendedPhases != 0, lockStages);
+			AppendTraceSub(a_row, menu.signals);
 		}
 
 		std::string Row(const Trace& a_trace, const TraceRow& a_sample, std::uint64_t a_seq)
@@ -250,6 +244,10 @@ namespace recorder::plugin
 				a_sample.depth, a_sample.cycles ? std::to_string(*a_sample.cycles) : "null", a_sample.cpu0, a_sample.cpu1);
 			if (a_sample.metric == "menu") {
 				AppendMenu(row, a_trace, a_sample);
+			} else if (a_sample.metric == TraceMetricName(Metric::damage)) {
+				if (const auto* damage = std::get_if<DamageTraceSample>(&a_sample.detail)) {
+					AppendDamageTrace(row, *damage);
+				}
 			}
 			row += "}\n";
 			return row;

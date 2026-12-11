@@ -1,15 +1,18 @@
+#include "EntityCache.h"
 #include "External.h"
 #include "Recorder.h"
 #if TN_MENU_TRACE
 #include "Trace.h"
 #endif
 #include "../src/FormKey.h"
+#include "../src/GameData.Number.h"
 #include "../src/PollState.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <barrier>
+#include <cmath>
 #include <format>
 #include <fstream>
 #include <iostream>
@@ -23,6 +26,8 @@
 
 using namespace recorder;
 using namespace std::chrono_literals;
+
+void TestDamage(const std::filesystem::path& a_root);
 
 namespace recorder
 {
@@ -42,6 +47,11 @@ namespace recorder
 		static constexpr std::size_t GapQueueBytes()
 		{
 			return Recorder::kItemBytes + sizeof(Recorder::Gap);
+		}
+
+		static std::size_t EventQueueBytes(const std::string& a_body)
+		{
+			return Recorder::kItemBytes + a_body.capacity() + 1;
 		}
 	};
 }
@@ -97,6 +107,183 @@ namespace
 	bool Contains(std::string_view a_text, std::string_view a_part)
 	{
 		return a_text.find(a_part) != std::string_view::npos;
+	}
+
+	void WaitForEmptyQueue(Recorder& a_recorder, Clock::time_point a_deadline, std::string_view a_case)
+	{
+		while (RecorderTestAccess::QueueBytes(a_recorder) != 0) {
+			if (Clock::now() >= a_deadline) {
+				break;
+			}
+			std::this_thread::sleep_for(1ms);
+		}
+		if (Clock::now() >= a_deadline) {
+			throw std::runtime_error(std::format("{}: writer missed the drain deadline", a_case));
+		}
+	}
+
+	void WriterPollsForEvents(const std::filesystem::path& a_root)
+	{
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		recorder.NewGame();
+		const auto run = recorder.Observe().run;
+		WaitForEmptyQueue(recorder, Clock::now() + 5s, "default writer startup");
+		std::this_thread::sleep_for(100ms);
+
+		const auto started = Clock::now();
+		Require(EventAt(recorder, 1, Class::normal) == 1, "writer polling test event was rejected");
+		WaitForEmptyQueue(recorder, started + 350ms, "default writer polling");
+		Require(Contains(RunText(a_root, run), R"("k":"ev","seq":1,)"), "default writer did not write the ordinary event");
+		std::cout << std::format("writer default 50ms polling: ordinary event written in {:.1f} ms (allowance 350 ms)\n",
+			std::chrono::duration<double, std::milli>(Clock::now() - started).count());
+	}
+
+	void WriterNotifications(const std::filesystem::path& a_root)
+	{
+		constexpr auto writerWait = 2s;
+		constexpr auto quietTime = 200ms;
+		constexpr auto promptTime = 750ms;
+		constexpr auto standardQueue = 16u * 1024;
+		constexpr auto firstEvent = R"("k":"ev","seq":1,)";
+		const auto test = [&](const char* a_case, std::size_t a_queueBytes, auto a_exercise) {
+			const auto root = a_root / std::format("writer-{}", a_case);
+			auto recorder = std::make_unique<Recorder>(Options{ .root = root, .queueBytes = a_queueBytes,
+				.runtime = "test", .writerWait = writerWait });
+			recorder->NewGame();
+			WaitForEmptyQueue(*recorder, Clock::now() + 5s, "writer notification startup");
+			// Give the writer time to enter its empty-queue wait after writing the header.
+			std::this_thread::sleep_for(100ms);
+			a_exercise(recorder, root, recorder->Observe().run);
+		};
+		const auto prompt = [&](const auto& a_recorder, const auto& a_store, Id a_run, std::string_view a_row,
+			Clock::time_point a_started, const char* a_case) {
+			if (a_recorder) {
+				WaitForEmptyQueue(*a_recorder, a_started + promptTime, a_case);
+			}
+			const auto elapsed = Clock::now() - a_started;
+			if (elapsed >= promptTime || !Contains(RunText(a_store, a_run), a_row)) {
+				throw std::runtime_error(std::format("{}: writer did not promptly write the expected row", a_case));
+			}
+			std::cout << std::format("writer {}: written in {:.1f} ms (limit 750 ms, wait 2 s)\n",
+				a_case, std::chrono::duration<double, std::milli>(elapsed).count());
+		};
+
+		test("quiet", standardQueue, [&](auto& a_recorder, const auto& a_store, Id a_run) {
+			const auto epoch = a_recorder->Observe().epoch;
+			const auto started = Clock::now();
+			Require(EventAt(*a_recorder, 1, Class::normal) == 1, "ordinary event was rejected");
+			Require(EventAt(*a_recorder, 2, Class::detail) == 2, "detail event was rejected");
+			a_recorder->RecordGap(epoch, Kind::level, GapReason::budget);
+			a_recorder->RecordGap(epoch, Kind::level, GapReason::oversize); // Enqueues the budget gap.
+			std::this_thread::sleep_for(quietTime);
+			const auto before = RunText(a_store, a_run);
+			Require(!Contains(before, R"("k":"ev")") && !Contains(before, R"("k":"gap")"),
+				"ordinary event, detail event, or gap woke the writer");
+			WaitForEmptyQueue(*a_recorder, started + 4s, "ordinary/detail/gap polling");
+			const auto after = RunText(a_store, a_run);
+			Require(Contains(after, firstEvent) && Contains(after, R"("k":"ev","seq":2,)") &&
+				Contains(after, R"("k":"gap","first":3,)"), "writer poll did not write ordinary/detail events and gap");
+			std::cout << "writer ordinary/detail/gap: absent after 200 ms, written by polling with wait 2 s\n";
+		});
+		test("critical", standardQueue, [&](auto& a_recorder, const auto& a_store, Id a_run) {
+			const auto started = Clock::now();
+			Require(EventAt(*a_recorder, 1, Class::critical) == 1, "critical event was rejected");
+			prompt(a_recorder, a_store, a_run, firstEvent, started, "critical");
+		});
+		test("queue-rejection", standardQueue, [&](auto& a_recorder, const auto& a_store, Id a_run) {
+			Require(EventAt(*a_recorder, 1, Class::normal) == 1, "queue rejection test could not enqueue a small event");
+			std::this_thread::sleep_for(quietTime);
+			Require(!Contains(RunText(a_store, a_run), firstEvent), "event drained before queue rejection");
+			const auto started = Clock::now();
+			Require(!EventAt(*a_recorder, 2, Class::detail, standardQueue), "event over the queue limit was accepted");
+			prompt(a_recorder, a_store, a_run, firstEvent, started, "queue-rejection backlog");
+			const auto save = Save(*a_recorder);
+			Require(save && save->point.cutoff == 2, "queue rejection did not advance the cutoff");
+			WaitForEmptyQueue(*a_recorder, Clock::now() + 5s, "queue rejection gap at save");
+			Require(Contains(RunText(a_store, a_run), R"("k":"gap","first":2,"last":2,"n":{"level":1},"reason":"queue")"),
+				"queue rejection was not written as a queue gap at save");
+			std::cout << "writer queue-rejection: queue gap for seq 2 written at save\n";
+		});
+		for (const bool below : { true, false }) {
+			auto body = std::format(R"({{"value":1,"padding":"{}"}})", std::string(16'000, 'x'));
+			const auto cost = RecorderTestAccess::EventQueueBytes(body);
+			test(below ? "below-quarter" : "quarter", 4 * (cost + below),
+				[&](auto& a_recorder, const auto& a_store, Id a_run) {
+					const auto epoch = a_recorder->Observe().epoch;
+					const auto started = Clock::now();
+					Require(a_recorder->RecordEvent(epoch, { Kind::level, Class::normal, 0, std::move(body) }) == 1,
+						"queue threshold event was rejected");
+					if (below) {
+						std::this_thread::sleep_for(quietTime);
+						Require(RecorderTestAccess::QueueBytes(*a_recorder) == cost &&
+							!Contains(RunText(a_store, a_run), firstEvent), "threshold - 1 woke the writer");
+						std::cout << std::format("writer threshold - 1: {} bytes queued, absent after 200 ms\n", cost);
+					} else {
+						prompt(a_recorder, a_store, a_run, firstEvent, started, "threshold (25%)");
+					}
+				});
+		}
+		test("save", standardQueue, [&](auto& a_recorder, const auto& a_store, Id a_run) {
+			Require(EventAt(*a_recorder, 1, Class::normal) == 1, "save test event was rejected");
+			const auto started = Clock::now();
+			Require(Save(*a_recorder).has_value(), "save test did not capture a cutoff");
+			prompt(a_recorder, a_store, a_run, R"("k":"save","cutoff":1,)", started, "save");
+		});
+		test("new-game", standardQueue, [&](auto& a_recorder, const auto& a_store, Id a_run) {
+			const auto started = Clock::now();
+			a_recorder->NewGame();
+			const auto next = a_recorder->Observe().run;
+			Require(next != a_run, "new game did not start a different run");
+			prompt(a_recorder, a_store, next, R"("by":"newGame")", started, "new game");
+		});
+		test("load", standardQueue, [&](auto& a_recorder, const auto& a_store, Id a_run) {
+			a_recorder->PreLoad();
+			const auto started = Clock::now();
+			a_recorder->PostLoad(true);
+			const auto next = a_recorder->Observe().run;
+			Require(next != a_run, "load did not start a different run");
+			prompt(a_recorder, a_store, next, R"("by":"load")", started, "load");
+		});
+		test("revert-coc", standardQueue, [&](auto& a_recorder, const auto& a_store, Id a_run) {
+			const auto started = Clock::now();
+			a_recorder->Revert();
+			prompt(a_recorder, a_store, a_run, R"("k":"end","reason":"revert")", started, "Revert");
+			std::this_thread::sleep_for(100ms);
+			const auto coc = Clock::now();
+			Require(a_recorder->World(a_recorder->Observe().epoch, false, false), "coc did not start a run");
+			prompt(a_recorder, a_store, a_recorder->Observe().run, R"("by":"coc")", coc, "coc");
+		});
+		test("shutdown", standardQueue, [&](auto& a_recorder, const auto& a_store, Id a_run) {
+			Require(EventAt(*a_recorder, 1, Class::normal) == 1, "shutdown test event was rejected");
+			const auto started = Clock::now();
+			a_recorder.reset();
+			prompt(a_recorder, a_store, a_run, firstEvent, started, "shutdown");
+		});
+	}
+
+	void NumberMatchesFormat()
+	{
+		const auto verify = [](double a_value) {
+			const auto expected = std::isfinite(a_value) ? std::format("{}", a_value) : "null";
+			std::string json = R"({"number":)";
+			plugin::AppendJsonNumber(json, a_value);
+			Require(json == R"({"number":)" + expected, "JSON number bytes differ from the previous formatter");
+		};
+		using Limits = std::numeric_limits<double>;
+		constexpr std::array values{ 0.0, -0.0, 42.0, -42.0, -76.125, 0.1, static_cast<double>(0.1f),
+			9007199254740991.0, 1e-300, -1e300, Limits::denorm_min(), Limits::min(), Limits::max(), -Limits::max(),
+			Limits::quiet_NaN(), Limits::infinity(), -Limits::infinity() };
+		constexpr std::array boundaries{ 1e-5, 1e-4, 1e-3, 1e4, 1e5, 1e6 };
+		for (const auto value : values) {
+			verify(value);
+		}
+		for (const auto boundary : boundaries) {
+			verify(std::nextafter(boundary, 0.0));
+			verify(boundary);
+			verify(std::nextafter(boundary, Limits::infinity()));
+		}
+		std::cout << std::format("JSON number formatting: {} values match the previous bytes, including nonfinite values\n",
+			values.size() + 3 * boundaries.size());
 	}
 
 	void SettingsParsing()
@@ -527,7 +714,9 @@ namespace
 		} const restore{ std::exchange(g_menuTraceSignals, &trace) };
 
 		recorder.NewGame();
-		Require(trace.woke, "menu trace did not record the first queue wake");
+		Require(trace.woke && trace.writerNotification == MenuTraceSignals::WriterNotification::unlocked,
+			"menu trace did not record the first queue wake after unlock");
+		trace = {};
 		trace.phase = MenuPhase::observe;
 		const auto observed = recorder.Observe();
 		Require(observed.active, "traced observation was inactive");
@@ -535,7 +724,10 @@ namespace
 		const Event menu{ Kind::menu, Class::low, 3.5, R"({"name":"MapMenu","opening":true})" };
 		Require(recorder.RecordEvent(observed.epoch, menu) == 1, "traced menu was not recorded");
 		Require(!recorder.RecordEvent(observed.epoch + 1, menu), "traced menu with the wrong epoch was recorded");
+		Require(trace.writerNotification == MenuTraceSignals::WriterNotification::none && !trace.woke && !trace.notifyNs,
+			"quiet or stale menu event was traced as a writer wake");
 	}
+
 #endif
 
 	void Condition1State(const std::filesystem::path& a_root)
@@ -1439,6 +1631,115 @@ namespace
 			"full file key cache lost a published prefix");
 	}
 
+	void EntityCacheIdentityAndBytes()
+	{
+		EntityCache<1> cache;
+		int player, base, otherBase, otherForm;
+		const char firstName[] = "한\"글\\\n";
+		const char sameNameAtNewAddress[] = "한\"글\\\n";
+		EntityIdentity identity{ &player, 20, 3, &base, firstName, EntityCacheGeneration() };
+		unsigned builds = 0;
+		const auto get = [&](std::string_view a_key) {
+			if (const auto* json = cache.Find(identity)) {
+				return *json;
+			}
+			++builds;
+			auto json = FormatEntity(a_key, identity.name);
+			cache.Store(identity, json, true, false);
+			return json;
+		};
+
+		const auto first = get("player");
+		Require(first == R"({"key":"player","name":"한\"글\\\n"})" && get("player") == first && builds == 1,
+			"entity cache did not preserve byte-identical player JSON on a hit");
+		identity.name = sameNameAtNewAddress;
+		Require(get("player") == first && builds == 2, "entity cache did not rebuild for a changed name pointer");
+		identity.formId = 0xFF000123;
+		const auto oldActorKey = "ref=dyn:FF000123;base=Skyrim.esm:3";
+		const auto actorJson = get(oldActorKey);
+		Require(actorJson == R"({"key":"ref=dyn:FF000123;base=Skyrim.esm:3","name":"한\"글\\\n"})" && builds == 3,
+			"entity cache did not rebuild for a changed FormID");
+		identity.actorBase = &otherBase;
+		Require(get(oldActorKey) == actorJson && builds == 4, "entity cache did not rebuild for a changed base address");
+		identity.actorBaseId = 4;
+		const auto newActorKey = "ref=dyn:FF000123;base=Skyrim.esm:4";
+		Require(get(newActorKey) == R"({"key":"ref=dyn:FF000123;base=Skyrim.esm:4","name":"한\"글\\\n"})" && builds == 5,
+			"entity cache did not rebuild for a new base FormID at the same address");
+		const auto previous = identity;
+		identity.form = &otherForm;
+		get(newActorKey);
+		Require(builds == 6 && !cache.Find(previous) && cache.Find(identity),
+			"entity cache retained an evicted form or matched two form addresses");
+		std::cout << "entity cache: identical JSON on hits, miss for changed base FormID at same address, bounded eviction\n";
+	}
+
+	void EntityCacheExpiry(const std::filesystem::path& a_root)
+	{
+		const auto started = Clock::now();
+		EntityCachePoll poll(started);
+		EntityCache<1> cache;
+		int player;
+		char name[] = "Alice";
+		EntityIdentity identity{ .form = &player, .formId = 20, .name = name };
+		poll.ObservePlayerName(name, name);
+		const auto verifyExpiry = [&](auto a_action, const char* a_failure) {
+			identity.generation = EntityCacheGeneration();
+			const auto previous = FormatEntity("player", name);
+			cache.Store(identity, previous, true, false);
+			const auto* cached = cache.Find(identity);
+			Require(cached && *cached == previous, "could not prime the entity cache");
+			a_action();
+			identity.generation = EntityCacheGeneration();
+			Require(!cache.Find(identity), a_failure);
+		};
+		const auto generation = EntityCacheGeneration();
+		poll.ExpirePeriodically(started + 29999ms);
+		poll.ObservePlayerName(name, name);
+		Require(EntityCacheGeneration() == generation, "cache generation changed before 30 s or for an unchanged name");
+		verifyExpiry([&] { poll.ExpirePeriodically(started + 30s); }, "entity cache did not expire at 30 s");
+		verifyExpiry([&] {
+			std::copy_n("Sofia", sizeof(name), name);
+			poll.ObservePlayerName(name, name);
+		}, "entity cache kept the old name at a reused address");
+		cache.Store(identity, FormatEntity("player", name), true, false);
+		const auto* cached = cache.Find(identity);
+		Require(cached && *cached == R"({"key":"player","name":"Sofia"})", "entity cache did not accept the new name");
+		const char movedName[] = "Sofia";
+		verifyExpiry([&] { poll.ObservePlayerName(movedName, movedName); },
+			"player name sampling missed a changed pointer with the same text");
+		verifyExpiry([&] { poll.ExpirePeriodically(started + 60s); }, "entity cache did not expire again at 60 s");
+
+		Recorder recorder({ .root = a_root, .runtime = "test" });
+		verifyExpiry([&] { recorder.NewGame(); }, "new game did not expire the entity cache");
+		verifyExpiry([&] { recorder.PreLoad(); }, "PreLoad did not expire the entity cache");
+		verifyExpiry([&] { recorder.PostLoad(false); }, "failed load did not expire the entity cache");
+		recorder.PreLoad();
+		verifyExpiry([&] { recorder.PostLoad(true); }, "load did not expire the entity cache");
+		verifyExpiry([&] { recorder.Revert(); }, "Revert did not expire the entity cache");
+		verifyExpiry([&] {
+			Require(recorder.World(recorder.Observe().epoch, false, false), "entity cache test could not start a coc run");
+		}, "coc did not expire the entity cache");
+		std::cout << "entity cache generation: 30 s expiry repeats, same-address rename and pointer change expire immediately, "
+			"new game, PreLoad, failed/successful load, Revert and coc expire\n";
+	}
+
+	void EntityCacheCopyAndKeyFailures()
+	{
+		EntityCache<1> cache;
+		int form;
+		const char name[] = "Lydia";
+		const EntityIdentity identity{ .form = &form, .name = name, .generation = EntityCacheGeneration() };
+		cache.Store(identity, FormatEntity("Skyrim.esm:1", ""), false, false);
+		Require(!cache.Find(identity), "entity cache stored JSON after a failed name copy");
+		cache.Store(identity, FormatEntity(":1", name), true, true);
+		Require(!cache.Find(identity), "entity cache stored JSON with a fallback key");
+		const auto json = FormatEntity("Skyrim.esm:1", name);
+		cache.Store(identity, json, true, false);
+		const auto* cached = cache.Find(identity);
+		Require(cached && *cached == json, "entity cache did not cache successful name and key reads");
+		std::cout << "entity cache admission: failed name copy skipped, fallback key skipped, successful name/key stored\n";
+	}
+
 	void AppendQuotedMatchesQuote()
 	{
 		struct Sample
@@ -1651,10 +1952,14 @@ int wmain(int argc, wchar_t* argv[])
 		std::ofstream points(root / "points.tsv");
 		Require(static_cast<bool>(points), "could not create point manifest");
 		SettingsParsing();
+		WriterPollsForEvents(root / "writer-polling");
+		WriterNotifications(root);
+		NumberMatchesFormat();
 		AdapterDiagnostics(root);
 		StatBaselineDiagnostics(root);
 		KindAndMetricNames();
 		Condition1State(root / "state");
+		TestDamage(root / "damage-lifecycle");
 		Condition1Baseline(root / "baseline");
 		Condition1CompletedQuests(root / "completed-quests", points);
 		Condition3Queue(root / "queue", points);
@@ -1681,6 +1986,9 @@ int wmain(int argc, wchar_t* argv[])
 		FormKeyMatchesFormat();
 		FileKeyCacheConcurrent();
 		FileKeyCacheFallback();
+		EntityCacheIdentityAndBytes();
+		EntityCacheExpiry(root / "entity-cache-expiry");
+		EntityCacheCopyAndKeyFailures();
 		AppendQuotedMatchesQuote();
 		TravelOriginState();
 		EquipScheduleState();
