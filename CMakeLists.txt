@@ -81,6 +81,7 @@ add_custom_target(package_probe
 
 set(TN_RECORDER_VERSION "0.3.0")
 add_library(recorder_core STATIC
+    recorder/core/CombatRules.cpp
     recorder/core/Adapters.cpp
     recorder/core/DamageState.cpp
     recorder/core/External.cpp
@@ -99,7 +100,11 @@ add_executable(recorder_replay EXCLUDE_FROM_ALL recorder/tests/Replay.cpp)
 target_link_libraries(recorder_replay PRIVATE recorder_core)
 target_compile_options(recorder_replay PRIVATE /utf-8 /W4 /permissive-)
 
-add_executable(recorder_core_test EXCLUDE_FROM_ALL recorder/tests/CoreTest.cpp recorder/tests/DamageTest.cpp)
+add_executable(recorder_core_test EXCLUDE_FROM_ALL
+    recorder/tests/CoreTest.cpp
+    recorder/tests/DamageTest.cpp
+    recorder/tests/CombatTest.cpp
+)
 target_link_libraries(recorder_core_test PRIVATE recorder_core)
 target_compile_definitions(recorder_core_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(recorder_core_test PRIVATE /utf-8 /W4 /permissive-)

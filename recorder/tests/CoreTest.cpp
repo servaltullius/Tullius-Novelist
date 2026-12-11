@@ -28,6 +28,7 @@ using namespace recorder;
 using namespace std::chrono_literals;
 
 void TestDamage(const std::filesystem::path& a_root);
+void TestCombat();
 
 namespace recorder
 {
@@ -1960,6 +1961,7 @@ int wmain(int argc, wchar_t* argv[])
 		KindAndMetricNames();
 		Condition1State(root / "state");
 		TestDamage(root / "damage-lifecycle");
+		TestCombat();
 		Condition1Baseline(root / "baseline");
 		Condition1CompletedQuests(root / "completed-quests", points);
 		Condition3Queue(root / "queue", points);

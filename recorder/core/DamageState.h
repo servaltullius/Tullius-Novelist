@@ -105,7 +105,14 @@ namespace recorder
 		double total{};
 		float minHpAfter;
 		float hpMax;
+
+		bool NeedsHealthEffects() const noexcept { return !attacker.has_value(); }
 	};
+
+	enum class HealthEffectSelection { skip, include, truncate };
+
+	HealthEffectSelection SelectHealthEffect(bool a_healthRelated, bool a_inactive, float a_magnitude,
+		std::size_t a_selected) noexcept;
 
 	class DamageState
 	{
@@ -114,6 +121,17 @@ namespace recorder
 
 		DamageSides TeammateSides(const void* a_target, const void* a_attacker) const noexcept;
 		void PublishTeammates(const Observation& a_observed, std::span<const void* const> a_teammates);
+
+		template <class FlushDamage>
+		void Poll(const Recorder& a_recorder, const Observation& a_observed,
+			std::span<const void* const> a_teammates, FlushDamage a_flushDamage)
+		{
+			PublishTeammates(a_observed, a_teammates);
+			if (a_recorder.Hooks().damageHook) {
+				a_flushDamage();
+			}
+		}
+
 		std::optional<DamageDecision> Evaluate(const Observation& a_observed, const DamageSample& a_sample,
 			double a_bigHitPct, std::optional<Clock::time_point> a_now = {});
 		std::vector<DotSummary> TakeDue(const Observation& a_observed, Clock::time_point a_now);
@@ -123,11 +141,7 @@ namespace recorder
 		template <class Change>
 		void Transition(Recorder& a_recorder, Change a_change)
 		{
-			if (!a_recorder.Hooks().damageHook) {
-				a_change();
-				return;
-			}
-			// A hook can observe the old epoch before locking here. Use() rejects it after the change.
+			// A poll or hook can observe the old epoch before locking here. Use() rejects it after the change.
 			std::lock_guard lock(_mutex);
 			Clear();
 			a_change();

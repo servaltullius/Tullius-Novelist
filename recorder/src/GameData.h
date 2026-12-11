@@ -1,5 +1,6 @@
 #pragma once
 
+#include "FormCheck.h"
 #include "Plugin.h"
 
 #include <format>
@@ -17,8 +18,7 @@ namespace recorder::plugin
 	template <class T>
 	const T* Checked(const void* a_pointer)
 	{
-		const auto* form = LiveForm(a_pointer);
-		return form && form->Is(T::FORMTYPE) ? form->As<T>() : nullptr;
+		return CheckedForm<T>(a_pointer, LiveForm);
 	}
 
 	std::string Entity(const RE::TESForm& a_form);
@@ -34,6 +34,7 @@ namespace recorder::plugin
 		Object& Text(std::string_view a_key, std::string_view a_value);
 		Object& RawPointer(std::string_view a_key, const void* a_pointer);
 		Object& Form(std::string_view a_key, const RE::TESForm* a_form, const void* a_pointer = nullptr);
+		Object& FormId(std::string_view a_key, RE::FormID a_id, const RE::TESForm* a_form);
 		Object& Flag(std::string_view a_key, bool a_value);
 		Object& Number(std::string_view a_key, double a_value);
 

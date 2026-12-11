@@ -1,3 +1,4 @@
+#include "CombatRules.h"
 #include "DamageHook.h"
 #include "External.h"
 #include "GameData.h"
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <cstring>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace recorder::plugin
@@ -50,7 +52,8 @@ namespace recorder::plugin
 					if (auto* recorder = ActiveRecorder(); recorder && a_event) {
 						Timing time(*recorder, M);
 						try {
-							if constexpr (std::is_same_v<E, RE::MenuOpenCloseEvent> || std::is_same_v<E, SKSE::ModCallbackEvent>) {
+							// Sinks that observe their own epoch can filter before taking the recorder lock.
+							if constexpr (std::is_invocable_v<decltype(Handler), Recorder&, const E&>) {
 								Handler(*recorder, *a_event);
 							} else if (const auto observed = recorder->Observe(); observed.active) {
 								Handler(*recorder, observed, *a_event);
@@ -394,6 +397,302 @@ namespace recorder::plugin
 				.Flag("unique", unique).Flag("playerSide", playerSide);
 			Emit(a_recorder, a_observed, Kind::death, unique || playerSide ? Class::critical : Class::normal,
 				std::move(body));
+		}
+
+		std::mutex g_combatMutex;
+		auto& g_combat = *new combat::State;
+		auto& g_parryDetails = *new std::unordered_map<RE::FormID, combat::ParryDetails>;
+
+		combat::Participants CombatCandidates(const void* a_first, const void* a_second = nullptr)
+		{
+			return combat::MatchParticipants(damage::State(), RE::PlayerCharacter::GetSingleton(), a_first, a_second);
+		}
+
+		bool CombatTeammate(const RE::TESForm* a_form)
+		{
+			const auto* actor = a_form->As<RE::Actor>();
+			return actor && actor->IsPlayerTeammate();
+		}
+
+		const RE::TESForm* CheckedReference(const void* a_pointer)
+		{
+			const auto* form = LiveForm(a_pointer);
+			return form && form->AsReference() ? form : nullptr;
+		}
+
+		void LoadParryDetails(const AdapterTable* a_adapters)
+		{
+			if (!a_adapters || std::ranges::none_of(a_adapters->Rows(AdapterRole::parryPlugin),
+				[](const auto& a_row) { return a_row.Loaded().value_or(false); })) {
+				return;
+			}
+			// Explosions may have no per-form editor ID getter. Use the editor ID registry
+			// when it contains the known signal names, and verify they belong to this adapter.
+			for (const std::string_view stem : {
+				"ParryPerfectPlayer", "ParryPerfectPlayerShield", "ParryPerfectNPC", "ParryPerfectNPCShield",
+				"ParryNormalPlayer", "ParryNormalPlayerShield", "ParryNormalNPC", "ParryNormalNPCShield" }) {
+				for (const std::string_view suffix : { "", "2", "3", "Sound" }) {
+					const auto id = std::format("{}{}", stem, suffix);
+					const auto* form = RE::TESForm::LookupByEditorID<RE::BGSExplosion>(id);
+					if (form && a_adapters->FindLoadedPlugin(AdapterRole::parryPlugin, form->GetFile(0))) {
+						if (const auto details = combat::ParseParryEditorId(id)) {
+							g_parryDetails.emplace(form->GetFormID(), *details);
+						}
+					}
+				}
+			}
+		}
+
+		void Parry(Recorder& a_recorder, const Observation& a_observed, const RE::TESHitEvent& e,
+			const RE::TESForm* a_target, const RE::TESForm& a_source)
+		{
+			{
+				std::lock_guard lock(g_combatMutex);
+				if (!g_combat.ObserveParry(a_observed.epoch, e.target.get(), Clock::now())) {
+					return;
+				}
+			}
+			Object body;
+			body.Form("target", a_target, e.target.get()).Number("sourceId", e.source);
+			const auto cached = g_parryDetails.find(e.source);
+			const auto details = cached != g_parryDetails.end() ? std::optional(cached->second) :
+				combat::ParseParryEditorId(CopyText(a_source.GetFormEditorID(), 128));
+			if (details) {
+				body.Text("grade", details->grade).Flag("shield", details->shield).Text("who", details->who);
+			}
+			Emit(a_recorder, a_observed, Kind::parry, Class::normal, std::move(body));
+		}
+
+		void Hit(Recorder& a_recorder, const RE::TESHitEvent& e)
+		{
+			const auto people = CombatCandidates(e.target.get(), e.cause.get());
+			if (!people.candidates.Relevant()) {
+				return;
+			}
+			const auto observed = a_recorder.Observe();
+			if (!observed.active) {
+				return;
+			}
+			const auto forms = combat::CheckParticipants(people, CheckedReference, CombatTeammate);
+			if (!forms) {
+				return;
+			}
+			const auto& [target, cause] = *forms;
+			const auto* source = e.source ? RE::TESForm::LookupByID(e.source) : nullptr;
+			const auto roles = combat::ClassifyHitSource(a_recorder.Adapters(), source ? source->GetFile(0) : nullptr,
+				source && source->Is(RE::FormType::Explosion));
+			if (roles.parry) {
+				roles.parry->CountHit();
+				Parry(a_recorder, observed, e, target, *source);
+				return;
+			}
+			using Flag = RE::TESHitEvent::Flag;
+			const auto* projectile = e.projectile ? RE::TESForm::LookupByID(e.projectile) : nullptr;
+			Object body;
+			body.Form("target", target, e.target.get()).Form("cause", cause, e.cause.get())
+				.FormId("source", e.source, source).FormId("projectile", e.projectile, projectile)
+				.Flag("power", e.flags.any(Flag::kPowerAttack)).Flag("sneak", e.flags.any(Flag::kSneakAttack))
+				.Flag("bash", e.flags.any(Flag::kBashAttack)).Flag("blocked", e.flags.any(Flag::kHitBlocked));
+			if (roles.modHit) {
+				roles.modHit->CountHit();
+				body.Flag("modHit", true).Text("modPlugin", roles.modHit->Name());
+			}
+			Emit(a_recorder, observed, Kind::hit, Class::detail, std::move(body));
+		}
+
+		void CriticalHit(Recorder& a_recorder, const RE::CriticalHit::Event& e)
+		{
+			const auto people = CombatCandidates(e.aggressor);
+			if (!people.candidates.Relevant()) {
+				return;
+			}
+			const auto observed = a_recorder.Observe();
+			if (!observed.active) {
+				return;
+			}
+			if (const auto forms = combat::CheckParticipants(people, Checked<RE::Actor>, CombatTeammate)) {
+				Object body;
+				body.Form("aggressor", forms->first, e.aggressor)
+					.Form("weapon", Checked<RE::TESObjectWEAP>(e.weapon), e.weapon).Flag("sneakHit", e.sneakHit);
+				Emit(a_recorder, observed, Kind::crit, Class::critical, std::move(body));
+			}
+		}
+
+		template <Kind K, Class C>
+		void CombatActorPair(Recorder& a_recorder, const void* a_first, const void* a_second,
+			std::string_view a_firstKey, std::string_view a_secondKey)
+		{
+			const auto people = CombatCandidates(a_first, a_second);
+			if (!people.candidates.Relevant()) {
+				return;
+			}
+			const auto observed = a_recorder.Observe();
+			if (!observed.active) {
+				return;
+			}
+			if (const auto forms = combat::CheckParticipants(people, Checked<RE::Actor>, CombatTeammate)) {
+				Object body;
+				body.Form(a_firstKey, forms->first, a_first).Form(a_secondKey, forms->second, a_second);
+				Emit(a_recorder, observed, K, C, std::move(body));
+			}
+		}
+
+		void Disarm(Recorder& a_recorder, const RE::DisarmedEvent::Event& e)
+		{
+			CombatActorPair<Kind::disarm, Class::critical>(a_recorder, e.source, e.target, "source", "target");
+		}
+
+		void Kill(Recorder& a_recorder, const RE::ActorKill::Event& e)
+		{
+			CombatActorPair<Kind::kill, Class::critical>(a_recorder, e.killer, e.victim, "killer", "victim");
+		}
+
+		void SoulTrap(Recorder& a_recorder, const RE::SoulsTrapped::Event& e)
+		{
+			CombatActorPair<Kind::soulTrap, Class::normal>(a_recorder, e.trapper, e.target, "trapper", "target");
+		}
+
+		void BowShot(Recorder& a_recorder, const RE::TESPlayerBowShotEvent& e)
+		{
+			const auto observed = a_recorder.Observe();
+			if (!observed.active) {
+				return;
+			}
+			bool fullDraw;
+			{
+				std::lock_guard lock(g_combatMutex);
+				fullDraw = g_combat.TakeFullDraw(observed.epoch);
+			}
+			Object body;
+			body.FormId("weapon", e.weapon, e.weapon ? RE::TESForm::LookupByID<RE::TESObjectWEAP>(e.weapon) : nullptr)
+				.FormId("ammo", e.ammo, e.ammo ? RE::TESForm::LookupByID<RE::TESAmmo>(e.ammo) : nullptr)
+				.Flag("fullDraw", fullDraw);
+			Emit(a_recorder, observed, Kind::bowShot, Class::detail, std::move(body));
+		}
+
+		void Action(Recorder& a_recorder, const SKSE::ActionEvent& e)
+		{
+			using GameAction = SKSE::ActionEvent::Type;
+			using ActionType = combat::ActionType;
+			static_assert(static_cast<ActionType>(GameAction::kWeaponSwing) == ActionType::weaponSwing);
+			static_assert(static_cast<ActionType>(GameAction::kSpellCast) == ActionType::spellCast);
+			static_assert(static_cast<ActionType>(GameAction::kSpellFire) == ActionType::spellFire);
+			static_assert(static_cast<ActionType>(GameAction::kVoiceCast) == ActionType::voiceCast);
+			static_assert(static_cast<ActionType>(GameAction::kVoiceFire) == ActionType::voiceFire);
+			static_assert(static_cast<ActionType>(GameAction::kBowDraw) == ActionType::bowDraw);
+			static_assert(static_cast<ActionType>(GameAction::kBowRelease) == ActionType::bowRelease);
+			static_assert(static_cast<ActionType>(GameAction::kBeginDraw) == ActionType::beginDraw);
+			const auto type = static_cast<ActionType>(e.type.get());
+			if (!combat::RecordsAction(type)) {
+				return;
+			}
+			const auto people = CombatCandidates(e.actor);
+			if (!people.candidates.Relevant()) {
+				return;
+			}
+			const auto observed = a_recorder.Observe();
+			if (!observed.active) {
+				return;
+			}
+			if (const auto forms = combat::CheckParticipants(people, Checked<RE::Actor>, CombatTeammate)) {
+				if (e.actor == people.player && (type == ActionType::bowDraw || type == ActionType::bowRelease)) {
+					std::lock_guard lock(g_combatMutex);
+					g_combat.ObserveBowAction(observed.epoch, type, Clock::now());
+				}
+				Object body;
+				body.Form("actor", forms->first, e.actor).Number("type", std::to_underlying(type))
+					.Number("slot", std::to_underlying(e.slot.get())).Form("source", LiveForm(e.sourceForm), e.sourceForm);
+				Emit(a_recorder, observed, Kind::action, Class::detail, std::move(body));
+			}
+		}
+
+		void SpellCast(Recorder& a_recorder, const RE::TESSpellCastEvent& e)
+		{
+			const auto people = CombatCandidates(e.object.get());
+			if (!people.candidates.Relevant()) {
+				return;
+			}
+			const auto observed = a_recorder.Observe();
+			if (!observed.active) {
+				return;
+			}
+			if (const auto forms = combat::CheckParticipants(people, Checked<RE::Actor>, CombatTeammate)) {
+				Object body;
+				body.Form("caster", forms->first, e.object.get())
+					.FormId("spell", e.spell, e.spell ? RE::TESForm::LookupByID(e.spell) : nullptr);
+				Emit(a_recorder, observed, Kind::spellCast, Class::detail, std::move(body));
+			}
+		}
+
+		void Shout(Recorder& a_recorder, const Observation& a_observed, const RE::ShoutAttack::Event& e)
+		{
+			// ShoutAttack is the player notification and carries no actor field.
+			Object body;
+			body.Form("shout", Checked<RE::TESShout>(e.shout), e.shout);
+			Emit(a_recorder, a_observed, Kind::shout, Class::normal, std::move(body));
+		}
+
+		void Effect(Recorder& a_recorder, const RE::TESMagicEffectApplyEvent& e)
+		{
+			const auto people = CombatCandidates(e.target.get(), e.caster.get());
+			if (!people.candidates.Relevant()) {
+				return;
+			}
+			const auto observed = a_recorder.Observe();
+			if (!observed.active) {
+				return;
+			}
+			const auto* effect = e.magicEffect ? RE::TESForm::LookupByID<RE::EffectSetting>(e.magicEffect) : nullptr;
+			if (!effect) {
+				return;
+			}
+			using Archetype = combat::EffectArchetype;
+			using GameArchetype = RE::EffectArchetype;
+			static_assert(static_cast<Archetype>(GameArchetype::kValueModifier) == Archetype::valueModifier);
+			static_assert(static_cast<Archetype>(GameArchetype::kDualValueModifier) == Archetype::dualValueModifier);
+			static_assert(static_cast<Archetype>(GameArchetype::kPeakValueModifier) == Archetype::peakValueModifier);
+			static_assert(static_cast<Archetype>(GameArchetype::kInvisibility) == Archetype::invisibility);
+			static_assert(static_cast<Archetype>(GameArchetype::kWerewolf) == Archetype::werewolf);
+			static_assert(static_cast<Archetype>(GameArchetype::kVampireLord) == Archetype::vampireLord);
+			static_assert(static_cast<Archetype>(GameArchetype::kEtherealize) == Archetype::etherealize);
+			const auto decision = combat::ClassifyEffectSource(a_recorder.Adapters(), effect->GetFile(0), [effect] {
+				const auto primary = effect->data.primaryAV;
+				using Flag = RE::EffectSetting::EffectSettingData::Flag;
+				return combat::EffectTraits{
+					.detrimental = effect->IsDetrimental(),
+					.archetype = static_cast<Archetype>(effect->GetArchetype()),
+					.primaryResource = primary == RE::ActorValue::kHealth || primary == RE::ActorValue::kMagicka ||
+						primary == RE::ActorValue::kStamina,
+					.hiddenInUI = effect->data.flags.any(Flag::kHideInUI),
+					.hasName = !effect->fullName.empty(),
+					.constantEffect = effect->data.castingType == RE::MagicSystem::CastingType::kConstantEffect
+				};
+			});
+			if (decision.ignored) {
+				decision.ignored->CountHit();
+				return;
+			}
+			if (decision.classification.empty()) {
+				return;
+			}
+			const auto forms = combat::CheckParticipants(people, CheckedReference, CombatTeammate);
+			if (!forms) {
+				return;
+			}
+			const auto classification = combat::ClassifyEffectTarget(decision.classification, people, forms->first, CombatTeammate);
+			if (classification.empty()) {
+				return;
+			}
+			{
+				std::lock_guard lock(g_combatMutex);
+				if (!g_combat.ObserveEffect(observed.epoch, e.target.get(), e.caster.get(), e.magicEffect, Clock::now())) {
+					return;
+				}
+			}
+			Object body;
+			body.Form("target", forms->first, e.target.get()).Form("caster", forms->second, e.caster.get())
+				.Form("effect", effect).Text("classification", classification);
+			Emit(a_recorder, observed, Kind::effect, Class::detail, std::move(body));
 		}
 
 		void Bleedout(Recorder& a_recorder, const Observation& a_observed, const RE::TESEnterBleedoutEvent& e)
@@ -804,14 +1103,11 @@ namespace recorder::plugin
 			g_party.next = now + 10s;
 			Party(a_recorder, a_observed);
 		}
-		const bool sampleScene = !menus.main && !menus.loading;
-		if (sampleScene || a_recorder.Hooks().damageHook) {
-			const auto teammates = KnownTeammates(a_observed.run);
-			if (sampleScene) {
-				PollScene(a_recorder, a_player, a_observed, teammates);
-			}
-			damage::Poll(a_recorder, a_player, a_observed, teammates);
+		const auto teammates = KnownTeammates(a_observed.run);
+		if (!menus.main && !menus.loading) {
+			PollScene(a_recorder, a_player, a_observed, teammates);
 		}
+		damage::Poll(a_recorder, a_player, a_observed, teammates);
 	}
 
 	void RegisterEvents()
@@ -822,12 +1118,19 @@ namespace recorder::plugin
 		}
 		g_externalAddress = StringAddress(*new RE::BSFixedString("TulliusNovelist_Event"));
 		auto* holder = RE::ScriptEventSourceHolder::GetSingleton();
+		if (const auto* recorder = ActiveRecorder()) {
+			LoadParryDetails(recorder->Adapters());
+		}
 		Add<RE::TESQuestStartStopEvent, Metric::questStartStop, QuestStartStop>(holder);
 		Add<RE::TESQuestStageEvent, Metric::questStage, QuestStage>(holder);
 		Add<RE::TESActorLocationChangeEvent, Metric::location, Location>(holder);
 		Add<RE::TESDeathEvent, Metric::death, Death>(holder);
 		Add<RE::TESEnterBleedoutEvent, Metric::bleedout, Bleedout>(holder);
 		Add<RE::TESCombatEvent, Metric::combat, Combat>(holder);
+		Add<RE::TESHitEvent, Metric::hit, Hit>(holder);
+		Add<RE::TESPlayerBowShotEvent, Metric::bowShot, BowShot>(holder);
+		Add<RE::TESSpellCastEvent, Metric::spellCast, SpellCast>(holder);
+		Add<RE::TESMagicEffectApplyEvent, Metric::effect, Effect>(holder);
 		Add<RE::TESContainerChangedEvent, Metric::item, Container>(holder);
 		Add<RE::TESSleepStopEvent, Metric::sleep, Rest<RE::TESSleepStopEvent>>(holder);
 		Add<RE::TESWaitStopEvent, Metric::wait, Rest<RE::TESWaitStopEvent>>(holder);
@@ -844,7 +1147,13 @@ namespace recorder::plugin
 		Add<RE::BooksRead::Event, Metric::book, Book>(RE::BooksRead::GetEventSource());
 		Add<RE::SpellsLearned::Event, Metric::spell, Spell>(RE::SpellsLearned::GetEventSource());
 		Add<RE::ItemCrafted::Event, Metric::craft, Craft>(RE::ItemCrafted::GetEventSource());
+		Add<RE::CriticalHit::Event, Metric::crit, CriticalHit>(RE::CriticalHit::GetEventSource());
+		Add<RE::DisarmedEvent::Event, Metric::disarm, Disarm>(RE::DisarmedEvent::GetEventSource());
+		Add<RE::ActorKill::Event, Metric::kill, Kill>(RE::ActorKill::GetEventSource());
+		Add<RE::ShoutAttack::Event, Metric::shout, Shout>(RE::ShoutAttack::GetEventSource());
+		Add<RE::SoulsTrapped::Event, Metric::soulTrap, SoulTrap>(RE::SoulsTrapped::GetEventSource());
 		Add<RE::MenuOpenCloseEvent, Metric::menu, Menu>(RE::UI::GetSingleton());
 		Add<SKSE::ModCallbackEvent, Metric::external, External>(SKSE::GetModCallbackEventSource());
+		Add<SKSE::ActionEvent, Metric::action, Action>(SKSE::GetActionEventSource());
 	}
 }

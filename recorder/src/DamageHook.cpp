@@ -212,29 +212,46 @@ namespace recorder::plugin::damage
 		public:
 			RE::BSContainer::ForEachResult Accept(RE::ActiveEffect* a_effect) override
 			{
+				using Result = RE::BSContainer::ForEachResult;
 				try {
 					const auto* base = a_effect ? a_effect->GetBaseObject() : nullptr;
-					if (base && (base->data.primaryAV == kHealth || base->data.secondaryAV == kHealth)) {
-						auto item = Object{}.Form("effect", base)
-							.Raw("spell", a_effect->spell ? Entity(*a_effect->spell) : std::string("null"))
-							.Number("archetype", static_cast<int>(base->GetArchetype()))
-							.Number("magnitude", a_effect->magnitude).Flag("detrimental", base->IsDetrimental())
-							.Flag("inactive", a_effect->flags.any(RE::ActiveEffect::Flag::kInactive))
-							.Number("elapsed", a_effect->elapsedSeconds).Number("duration", a_effect->duration).Finish();
-						if (json.size() > 1) {
-							item.insert(item.begin(), ',');
-						}
-						json += item;
+					if (!base) {
+						return Result::kContinue;
 					}
-					return RE::BSContainer::ForEachResult::kContinue;
+					const bool healthRelated = base->data.primaryAV == kHealth || base->data.secondaryAV == kHealth;
+					const bool inactive = a_effect->flags.any(RE::ActiveEffect::Flag::kInactive);
+					const auto selection = SelectHealthEffect(healthRelated, inactive, a_effect->magnitude, _count);
+					if (selection == HealthEffectSelection::skip) {
+						return Result::kContinue;
+					}
+					if (selection == HealthEffectSelection::truncate) {
+						truncated = true;
+						return Result::kStop;
+					}
+					auto item = Object{}.Form("effect", base)
+						.Raw("spell", a_effect->spell ? Entity(*a_effect->spell) : std::string("null"))
+						.Number("archetype", static_cast<int>(base->GetArchetype()))
+						.Number("magnitude", a_effect->magnitude).Flag("detrimental", base->IsDetrimental())
+						.Flag("inactive", inactive)
+						.Number("elapsed", a_effect->elapsedSeconds).Number("duration", a_effect->duration).Finish();
+					if (_count != 0) {
+						item.insert(item.begin(), ',');
+					}
+					json += item;
+					++_count;
+					return Result::kContinue;
 				} catch (...) {
 					// Return normally so the engine visitor can release its lock.
 					CallbackError();
-					return RE::BSContainer::ForEachResult::kStop;
+					return Result::kStop;
 				}
 			}
 
 			std::string json{ "[" };
+			bool truncated{};
+
+		private:
+			std::size_t _count{};
 		};
 	}
 
@@ -270,9 +287,6 @@ namespace recorder::plugin::damage
 	void Poll(Recorder& a_recorder, RE::PlayerCharacter& a_player, const Observation& a_observed,
 		std::span<const std::uint32_t> a_teammates)
 	{
-		if (!a_recorder.Hooks().damageHook) {
-			return;
-		}
 		std::array<const void*, DamageState::teammateCapacity> teammates{};
 		std::size_t count = 0;
 		for (const auto id : a_teammates) {
@@ -284,21 +298,28 @@ namespace recorder::plugin::damage
 				}
 			}
 		}
-		g_state.PublishTeammates(a_observed, std::span(teammates).first(count));
-
-		for (const auto& summary : g_state.TakeDue(a_observed, Clock::now())) {
-			const RE::NiPointer<RE::Actor> actor(RE::TESForm::LookupByID<RE::Actor>(summary.target));
-			const RE::NiPointer<RE::Actor> attacker(
-				summary.attacker ? RE::TESForm::LookupByID<RE::Actor>(*summary.attacker) : nullptr);
-			HealthEffectVisitor effects;
-			if (auto* magic = actor ? actor->AsMagicTarget() : nullptr) {
-				magic->VisitEffects(effects);
+		g_state.Poll(a_recorder, a_observed, std::span(teammates).first(count), [&] {
+			for (const auto& summary : g_state.TakeDue(a_observed, Clock::now())) {
+				const RE::NiPointer<RE::Actor> actor(RE::TESForm::LookupByID<RE::Actor>(summary.target));
+				const RE::NiPointer<RE::Actor> attacker(
+					summary.attacker ? RE::TESForm::LookupByID<RE::Actor>(*summary.attacker) : nullptr);
+				Object body;
+				body.Raw("target", actor ? Entity(*actor) : std::string("null"))
+					.Raw("attacker", attacker ? Entity(*attacker) : std::string("null"))
+					.Number("ticks", summary.ticks).Number("total", summary.total).Number("minHpAfter", summary.minHpAfter)
+					.Number("hpMax", summary.hpMax);
+				if (summary.NeedsHealthEffects()) {
+					HealthEffectVisitor effects;
+					if (auto* magic = actor ? actor->AsMagicTarget() : nullptr) {
+						magic->VisitEffects(effects);
+					}
+					body.Raw("healthEffects", effects.json += ']');
+					if (effects.truncated) {
+						body.Flag("healthEffectsTruncated", true);
+					}
+				}
+				a_recorder.RecordEvent(a_observed.epoch, { Kind::damageDot, Class::detail, GameDays(), body.Finish() });
 			}
-			auto body = Object{}.Raw("target", actor ? Entity(*actor) : std::string("null"))
-				.Raw("attacker", attacker ? Entity(*attacker) : std::string("null"))
-				.Number("ticks", summary.ticks).Number("total", summary.total).Number("minHpAfter", summary.minHpAfter)
-				.Number("hpMax", summary.hpMax).Raw("healthEffects", effects.json += ']').Finish();
-			a_recorder.RecordEvent(a_observed.epoch, { Kind::damageDot, Class::detail, GameDays(), std::move(body) });
-		}
+		});
 	}
 }
