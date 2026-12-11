@@ -281,16 +281,31 @@
 ## U4 생존·거래·범죄·생활
 
 - 한 가지 변경: 3.4절의 `consume`·`poison.apply`·`equip.combat`·`barter.merchant`·`ItemNoise`(`noise: true`)·`activate`·`lock`(같은 실내 셀 또는 같은 월드스페이스이고 거리 ≤1024)·`lock.picked`·`pickpocket`·`chest`·`furniture`·`stat`을 더한다. P1 결과에 따라 은신 문맥과 `stat.baseline`을 넣는다.
-- [ ] 단위 시험: 소모품 종류(물약·음식·독), 체력·매지카·기력 비율, `lock` 공간·거리 필터(같은 셀 1024 안, 1024 밖, 다른 셀, 다른 월드스페이스), `ItemNoise` 표시, 상인 조회 순서(`GetTargetRefHandle` 다음 `MenuTopicManager`), 평시 장비 변경과 책(형식 27) 제외
-- [ ] 실사용(devbench)
-  - `consume`: Papyrus `EquipItem`으로 물약·음식 각각, 체력·매지카·기력 비율이 그 순간 값과 맞음
-  - `equip.combat`: 전투 중 무기·방패·화살 교체는 기록, 평시 교체는 기록 안 됨(`equip.snapshot`만), 책 열기는 장비 교체로 안 셈
-  - `barter.merchant`: `ShowBarterMenu`로 상인 창을 열어 1건. 상인 핸들이 비는 경우의 대체 경로는 단위 시험으로
-  - `activate`·`furniture`: 상자와 작업대를 `Activate`. 작업대 진입·이탈 두 줄
-  - `lock`: 같은 셀 가까운 문, 1024 밖 문, 다른 셀 문을 각각 Papyrus `Lock`으로 바꿔 첫째만 기록
-  - `stat`: 장소 발견처럼 통계가 오르는 조작에서 `stat`이 나오는지 먼저 확인(아직 나온 근거가 없다)
-- [ ] 실사용(사람): 실제 사고팔기(물품·금화 `item` 이동과 `buy and sell torches.esp` 횃불의 `noise: true`), 자물쇠 따기(`lock.picked`), 소매치기 성공(`pickpocket`·통계·물품 이동을 같은 시각에 묶어 확인), 상자 털기(`chest`), 독 바르기 확인창의 수락·취소 각각에서 `TESEquipEvent`·`PoisonedWeapon` 중 무엇이 오는지와 `consume`·`poison.apply` 기록, 은신 들킴(P1이 고른 경로)
-- [ ] 성능(M1): 각 싱크 p99 ≤20µs(사건 줄을 만드는 호출은 ≤40µs, 사용자 결정 12-11)
+### U4 구현 (12-11)
+
+- 구현: Sol 워커 2회(구현, 검토 반영)와 반영 회차의 시험 충돌 정지 1회(기존 통계 상태 직렬화 시험의 상태 주입을 `NewGame()` 뒤로 옮기도록 허락). 사건 처리기는 `recorder/src/Events.cpp`, 통계 기준선은 `recorder/src/World.cpp`, 순수 판정은 `recorder/core/LifeRules.*`다.
+- 사건
+  - `consume`: 기존 장비 싱크에서 `AlchemyItem` 장착을 플레이어·로드된 동료에 대해 `kind`(potion·food·poison)와 체력·매지카·기력 비율(현재/`GetActorValueMax`)로 남긴다. 소모품과 책은 장비 정착 예약으로 세지 않는다.
+  - `equip.combat`: 전투 중인 플레이어의 무기·방패·화살 장착·해제. 무기를 해제할 때 엔진이 자동으로 끼우는 맨손(`Skyrim.esm` 0x1F4)은 빼고 정착 예약만 한다(게임에서 찾음).
+  - `poison.apply`: CommonLib에 구조만 있어 게임의 독 이벤트 소스 게터(`RELOCATION_ID(40058, 41069)`, 함수 안 정적 객체를 돌려주는 짧은 게터임을 디스어셈블로 확인)를 쓴다. 필드 없는 통지라 `{}`.
+  - `barter.merchant`: `BarterMenu`가 열릴 때 거래 대상 → 현재 대화 상대 → 마지막 대화 상대 중 참조 검증을 통과한 첫 후보. 모두 실패하면 `barterMerchantMissing`을 올린다.
+  - `item`의 `noise: true`: 물품 원본 플러그인이 `ItemNoisePlugins` 행이면 붙이고 그 행 `hits`를 올린다.
+  - `activate`(플레이어가 활성화한 대상과 `sneaking`), `lock`(같은 실내 셀 또는 같은 월드스페이스이고 거리 ≤1024, 대상 검증 뒤 `locked`·잠금 수준), `lock.picked`·`chest`(필드 없는 통지), `pickpocket`(`numItems`), `furniture`(플레이어, `entering`, 작업대 종류), `stat`(이름, 값).
+  - `stat.baseline`: P1의 통계 조회 함수 대신 게임 내부 통계 배열을 직접 훑는다(1.5.97·1.6.1170·1.7.104 모두 표시 바이트·배열 포인터·개수 전역과 원소 0x20바이트, +0x00 이름, +0x10 값이 같음을 디스어셈블로 확인). 이름 목록 없이 전체 통계가 나온다. 판이 셋 중 하나가 아니면 재배치 주소를 건드리지 않고 `unsupportedRuntime`. 배열·이름은 안전 읽기, 준비 안 되면 5초 재시도 뒤 `failed`, 새 실행은 `pending`부터.
+- 교차 검토: Sol 두 번(구현, 반영분). 반영한 것: NPC 상인·활성화 대상이 주소로만 남던 결함(형식 검사가 `Reference`만 받음, 게임에서도 재현), 장비 사전 필터가 처음 보는 동료의 발견 경로를 막던 후퇴, `lock`이 대상 검증 전에 셀·좌표를 읽던 순서, 새 실행에 이전 통계 상태가 남던 것. 반대한 것: 쓰기 스레드가 이전 실행 상태를 읽은 직후 새 실행이 시작될 때 `health.json` 한 번의 게시가 옛 값인 것(진단 파일 한 주기 지연, 다음 게시에서 바로잡힘).
+- [x] 단위 시험(`LifeTest.cpp`): 소모품 종류와 세 비율(최대값 0 이하), 장비 정착 경로(책·소모품 제외, 맨손), 처음 보는 동료의 발견 경로, `lock` 공간·거리(같은 셀 1024 안·밖, 다른 셀, 다른 월드스페이스, 실내·실외 섞임, 셀 없음)와 검증 전 읽기 없음, 상인 후보 순서(NPC·상자·무효 섞음), `ItemNoise` 표시와 `hits`, 통계 배열(판 허용 목록, 원소 해석, null 이름, 개수 경계, 재시도, 새 실행의 `pending`). 워커가 수정마다 일부러 되돌리면 실패함을 확인했다(17건).
+- [x] 실사용(12-11, devbench, 측정판, 결과 `G:\skyrim-build\TulliusNovelist\menutrace\results13-u4`)
+  - `stat.baseline`: 실행 시작 뒤 1줄, 통계 108개(지역별 현상금 등). `health.json` `statBaseline: recorded`.
+  - `consume`: Papyrus `EquipItem`으로 체력 회복 물약은 `potion`, 사과는 `food`.
+  - `equip.combat`: 평시 단검 교체는 `equip.snapshot`만, 전투 중 교체는 장착·해제 줄, 맨손은 수정 뒤 기록 안 됨.
+  - `poison.apply`: `EquipItem(독, 조용히)`는 확인창 없이 바로 발라 1건.
+  - `barter.merchant`: 벨레쏘어 복제본에 `ShowBarterMenu`로 연 거래창 1건, 수정 뒤 개체(`ref=dyn:…;base=Skyrim.esm:13BA1`). 같은 거래창에서 `buy and sell torches.esp` 횃불 이동에 `noise: true`.
+  - `activate`: 상자와 연금술 실험대, 의자 활성화가 대상 개체와 함께 기록됨(이 모드팩에서는 저택 개조 모드가 대상을 덮음).
+  - `lock`: 플레이어에서 141 떨어진 문의 잠금·해제 2줄(`locked`, `level`), 같은 셀 1,180·1,556 떨어진 문과 바깥 셀 문은 기록 안 됨.
+  - 미확인(사람 플레이): `furniture`(스크립트 활성화로는 플레이어가 앉지 않아 제작 메뉴만 열리고 가구 진입 사건이 나지 않는다, `GetSitState` 0), `stat`(`Game.IncrementStat`으로는 이벤트가 오지 않는다), 실제 사고팔기, 자물쇠 따기(`lock.picked`), 소매치기(`pickpocket`), 상자 털기(`chest`), 독 확인창의 수락·취소, 은신 들킴(P1이 고른 `combat`·`player.state` 조인).
+- [x] 성능(M1 측정판, 선점 제외 p99, 판정값은 사건을 내지 않는 경로 ≤20µs·사건 줄을 만드는 호출 ≤40µs): 걸러지는 경로 `activate` 2.4µs, `lock` 9.3µs(대상 검증이 먼저라 p50 8.5), `furniture` 1.5µs. 줄을 포함한 호출 `activate` 21.4µs, `lock` 27.1µs, `equip` 28.5µs, `menu` 38.8µs, `item` 39.7µs(n=20, 기준에 바짝 붙음). `stat.baseline`은 실행당 1회 110~120µs(주 스레드 비동기 지표, 20µs 경고 제외). 10명 전투 60초 프레임당 기록기 합계 최대 0.201ms.
+
+- 범위 밖 발견: 빌드와 겹쳐 돌린 `verify.py`의 강제 종료 시험이 U3·U4 워커에서 각 1회 `expected one run file, found 0`으로 실패했고, 부하 없이 다시 돌리면 통과했다. 1-2a 강제 종료 시험이 부하에 민감한 것으로 보이며 원인은 확인하지 않았다(V3 전에 볼 것).
 
 ## V1 B2 실기 대조
 
