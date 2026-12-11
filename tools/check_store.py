@@ -118,7 +118,8 @@ def read_header(row):
     return Run(run, character, parents)
 
 
-def add_row(run, row):
+def add_row(run, row, *, check_event_payload=True):
+    """Advance the run, optionally leaving event class and data checks to a reporter."""
     kind = row.get("k")
     if run.ended:
         raise Damage("line after end")
@@ -136,8 +137,10 @@ def add_row(run, row):
             raise Damage("invalid event ms")
         if not finite_number(row.get("gt")):
             raise Damage("invalid event gt")
-        if (not isinstance(row.get("d"), dict) or not isinstance(row.get("t"), str) or
-                row.get("c") not in ("critical", "normal", "low", "detail")):
+        if not isinstance(row.get("t"), str):
+            raise Damage("invalid event fields")
+        if check_event_payload and (not isinstance(row.get("d"), dict)
+                                    or row.get("c") not in ("critical", "normal", "low", "detail")):
             raise Damage("invalid event fields")
         event_type = row["t"]
         source_type = QUEST_SUPPLEMENT_SOURCES.get(event_type)
