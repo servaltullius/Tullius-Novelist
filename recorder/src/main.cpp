@@ -1,3 +1,4 @@
+#include "DamageHook.h"
 #include "GameData.h"
 #include "Text.h"
 #if TN_MENU_TRACE
@@ -138,6 +139,7 @@ namespace recorder::plugin
 				auto* recorder = ActiveRecorder();
 				if (recorder) {
 					Timing timing(*recorder, Metric::poll);
+					ExpireEntityCachePeriodically();
 					const auto observed = recorder->Observe();
 					if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->Is3DLoaded()) {
 						const auto menus = ObserveMenus();
@@ -146,7 +148,10 @@ namespace recorder::plugin
 						}
 						bool started = false;
 						if (!observed.active) {
-							started = recorder->World(observed.epoch, menus.main, menus.loading);
+							started = damage::State().StartWorld(*recorder, observed, menus.main, menus.loading);
+							if (started) {
+								damage::InstallOnce(recorder->Hooks(), g_startupLog, Log);
+							}
 						}
 						const auto current = recorder->Observe();
 						if (current.active && current.epoch == observed.epoch + static_cast<unsigned>(started)) {
@@ -270,7 +275,7 @@ namespace recorder::plugin
 #endif
 			try {
 				if (auto* recorder = ActiveRecorder()) {
-					recorder->Revert();
+					damage::State().Transition(*recorder, [&] { recorder->Revert(); });
 				}
 			} catch (...) {
 				CallbackError();
@@ -297,13 +302,19 @@ namespace recorder::plugin
 					}
 					break;
 				case Message::kPreLoadGame:
-					recorder->PreLoad();
+					damage::State().Transition(*recorder, [&] { recorder->PreLoad(); });
 					break;
-				case Message::kPostLoadGame:
-					recorder->PostLoad(a_message->data != nullptr);
+				case Message::kPostLoadGame: {
+					const bool ok = a_message->data != nullptr;
+					damage::State().Transition(*recorder, [&] { recorder->PostLoad(ok); });
+					if (ok) {
+						damage::InstallOnce(recorder->Hooks(), g_startupLog, Log);
+					}
 					break;
+				}
 				case Message::kNewGame:
-					recorder->NewGame();
+					damage::State().Transition(*recorder, [&] { recorder->NewGame(); });
+					damage::InstallOnce(recorder->Hooks(), g_startupLog, Log);
 					break;
 				case Message::kSaveGame: {
 					const auto* bytes = static_cast<const char*>(a_message->data);

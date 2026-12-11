@@ -1,3 +1,4 @@
+#include "DamageHook.h"
 #include "External.h"
 #include "GameData.h"
 #include "QuestText.h"
@@ -803,8 +804,13 @@ namespace recorder::plugin
 			g_party.next = now + 10s;
 			Party(a_recorder, a_observed);
 		}
-		if (!menus.main && !menus.loading) {
-			PollScene(a_recorder, a_player, a_observed, KnownTeammates(a_observed.run));
+		const bool sampleScene = !menus.main && !menus.loading;
+		if (sampleScene || a_recorder.Hooks().damageHook) {
+			const auto teammates = KnownTeammates(a_observed.run);
+			if (sampleScene) {
+				PollScene(a_recorder, a_player, a_observed, teammates);
+			}
+			damage::Poll(a_recorder, a_player, a_observed, teammates);
 		}
 	}
 

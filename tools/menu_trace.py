@@ -12,6 +12,7 @@ PHASES = ("lookup", "observe", "state", "place", "emit", "baseline")
 EMIT_FIELDS = ("emitBodyNs", "gameDaysNs", "recordPreNs", "recordLockNs", "recordLockedNs", "notifyNs", "recordPostNs")
 SUB_FIELDS = ("entityNs", "entityCount", "keyFileNs", "keyFormatNs", "nameNs", "copyCount", "copyNs",
               *EMIT_FIELDS)
+CACHE_FIELDS = ("entityCacheHits", "entityCacheMisses")
 LINEAR_BUCKETS = 1024
 LIMIT_NS = 20_000
 TRACE_TAIL_NOTE = "종료 직전 1초 안의 호출과 유실은 파일에 없을 수 있습니다."
@@ -106,7 +107,8 @@ def read_trace(path, timelines):
             row["otherNs"] = wall - sum(row[f"{phase}Ns"] for phase in PHASES)
             if "sub" in row:
                 sub = row["sub"]
-                if not isinstance(sub, dict) or any(type(sub.get(field)) is not int for field in SUB_FIELDS):
+                if (not isinstance(sub, dict) or any(type(sub.get(field)) is not int for field in SUB_FIELDS)
+                        or any(field in sub and type(sub[field]) is not int for field in CACHE_FIELDS)):
                     raise ValueError("invalid substage counters")
                 row["emitOtherNs"] = row["emitNs"] - sum(sub[field] for field in EMIT_FIELDS)
             at = started + timedelta(milliseconds=row["t"])
@@ -168,6 +170,10 @@ def summarize(paths, timelines, top):
         samples = [call["sub"] for call in calls if "sub" in call]
         if samples:
             means = {field: sum(sample[field] for sample in samples) / len(samples) for field in SUB_FIELDS}
+            for field in CACHE_FIELDS:
+                values = [sample[field] for sample in samples if field in sample]
+                if values:
+                    means[field] = sum(values) / len(values)
             summary["sub"] = dict(n=len(samples), means=means)
         menus.append(summary)
     rows.sort(key=lambda row: row["wallNs"], reverse=True)
@@ -197,15 +203,18 @@ def print_report(report):
     measured = [row for row in report["menus"] if "sub" in row]
     if measured:
         print("\nSubstage averages (us and counts per measured call)")
-        columns = [(field, field.removesuffix("Ns")) for field in SUB_FIELDS]
+        fields = (*SUB_FIELDS, *(field for field in CACHE_FIELDS
+                                 if any(field in row["sub"]["means"] for row in measured)))
+        columns = [(field, field.removesuffix("Ns")) for field in fields]
         print(f"{'Menu':<28} {'Action':<6} {'sub n':>6}" +
               "".join(f" {label:>12}" for _, label in columns))
         for row in measured:
             sub = row["sub"]
             action = "open" if row["opening"] else "close"
-            values = [sub["means"][field] / (1000 if field.endswith("Ns") else 1) for field, _ in columns]
+            values = [f"{sub['means'][field] / (1000 if field.endswith('Ns') else 1):.3f}"
+                      if field in sub["means"] else "-" for field, _ in columns]
             print(f"{menu_name(row):<28} {action:<6} {sub['n']:>6}" +
-                  "".join(f" {value:>12.3f}" for value in values))
+                  "".join(f" {value:>12}" for value in values))
 
     def call(row):
         action = "open" if row["opening"] else "close"
@@ -220,12 +229,13 @@ def print_report(report):
         phases = " ".join(f"{phase}={row[f'{phase}Ns']}" for phase in PHASES)
         print(f"    {phases} otherNs={row['otherNs']} ns")
         if "sub" in row:
-            values = " ".join(f"{field}={row['sub'][field]}" for field in SUB_FIELDS)
+            values = " ".join(f"{field}={row['sub'][field]}" for field in (*SUB_FIELDS, *CACHE_FIELDS)
+                              if field in row["sub"])
             print(f"    sub {values} emitOtherNs={row['emitOtherNs']}")
         print(f"    outer={row['outerNs']} ns  residual={f'{residual:.1f}' if residual is not None else '-'} ns"
               f"  Timing preemption lower bound={f'{lower_bound:.1f}' if lower_bound is not None else '-'} ns"
               f"  cpu={row['cpu0']}->{row['cpu1']} changed={row['cpuChanged']}"
-              f"  timed={row['timed']} woke={row['woke']} contended={row['contended']}")
+              f"  timed={row['timed']} woke={row['woke']} (notified on first append) contended={row['contended']}")
     print(f"\nCalls over 20 us ({len(report['over20us'])})")
     for row in report["over20us"]:
         print(f"  {call(row)}  {row['classification']}")
