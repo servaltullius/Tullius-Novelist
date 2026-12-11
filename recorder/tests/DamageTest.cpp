@@ -628,6 +628,35 @@ namespace
 			"stale Publish/Evaluate/TakeDue/Recover rejected\n";
 	}
 
+	void DotHealthEffects()
+	{
+		DotSummary window{};
+		Require(window.NeedsHealthEffects(), "DoT effects: an unknown source must collect health effects");
+		window.attacker = 0x123;
+		Require(!window.NeedsHealthEffects(), "DoT effects: a verified source must skip effect traversal");
+
+		using Selection = HealthEffectSelection;
+		Require(SelectHealthEffect(false, false, 1.0f, 0) == Selection::skip,
+			"DoT effects: a non-health effect must be skipped");
+		Require(SelectHealthEffect(true, true, 1.0f, 0) == Selection::skip,
+			"DoT effects: an inactive health effect must be skipped");
+		Require(SelectHealthEffect(true, false, 0.0f, 0) == Selection::skip &&
+			SelectHealthEffect(true, false, -0.0f, 0) == Selection::skip,
+			"DoT effects: a zero-magnitude health effect must be skipped");
+		for (std::size_t selected = 0; selected < 8; ++selected) {
+			Require(SelectHealthEffect(true, false, -1.0f, selected) == Selection::include,
+				"DoT effects: the first eight active nonzero health effects must be included");
+		}
+		Require(SelectHealthEffect(false, false, 1.0f, 8) == Selection::skip &&
+			SelectHealthEffect(true, true, 1.0f, 8) == Selection::skip &&
+			SelectHealthEffect(true, false, 0.0f, 8) == Selection::skip,
+			"DoT effects: ineligible entries must not mark the list truncated");
+		Require(SelectHealthEffect(true, false, 1.0f, 8) == Selection::truncate,
+			"DoT effects: the ninth eligible effect must mark the list truncated");
+		std::cout << "DoT healthEffects: verified source skips traversal, active nonzero health effects only, "
+			"first eight included, ninth marks truncation\n";
+	}
+
 	void DamageDisabled(const std::filesystem::path& a_root)
 	{
 		const HookSettings disabled{ .damageHook = false };
@@ -647,17 +676,32 @@ namespace
 
 		Recorder recorder({ .root = a_root, .runtime = "test", .hooks = disabled });
 		DamageState state;
-		const Observation seeded{ .active = true };
 		int actor{};
 		const std::array<const void*, 1> teammates{ &actor };
-		state.PublishTeammates(seeded, teammates);
+		bool flushed = false;
+		const auto poll = [&](const Observation& a_observed) {
+			state.Poll(recorder, a_observed, teammates, [&] { flushed = true; });
+		};
+		poll(Observation{ .active = true });
+		Require(state.TeammateSides(&actor, nullptr).target && !flushed,
+			"DamageHook=0 poll must publish teammates and skip DoT flush");
 		Require(state.StartWorld(recorder, recorder.Observe(), false, false) && recorder.Observe().active &&
-			state.TeammateSides(&actor, nullptr).target, "disabled StartWorld touched damage state or failed to start a run");
-		state.Transition(recorder, [&] { recorder.Revert(); });
-		Require(!recorder.Observe().active && state.TeammateSides(&actor, nullptr).target,
-			"disabled Transition touched damage state or did not run its callback");
+			!state.TeammateSides(&actor, nullptr).Relevant(), "DamageHook=0 StartWorld must clear the previous snapshot");
+		const auto started = recorder.Observe();
+		poll(started);
+		Require(state.TeammateSides(&actor, nullptr).target && !flushed,
+			"DamageHook=0 poll must publish teammates in the new world epoch");
+
+		state.Transition(recorder, [&] { recorder.PreLoad(); });
+		poll(started);
+		Require(!recorder.Observe().active && !state.TeammateSides(&actor, nullptr).Relevant(),
+			"DamageHook=0 PreLoad must clear teammates and reject a stale poll");
+		state.Transition(recorder, [&] { recorder.PostLoad(true); });
+		poll(recorder.Observe());
+		Require(state.TeammateSides(nullptr, &actor).attacker && !flushed,
+			"DamageHook=0 poll must publish teammates after loading a run");
 		std::cout << "U1 G/H DamageHook=0: one disabled log, install/self-test gated, "
-			"Transition and StartWorld forward to recorder without clearing damage state\n";
+			"poll publishes teammates without DoT flush, StartWorld and PreLoad clear snapshot, stale poll rejected\n";
 	}
 }
 
@@ -669,6 +713,7 @@ void TestDamage(const std::filesystem::path& a_root)
 	DamageStageTrace(a_root.parent_path());
 #endif
 	DamageWindows();
+	DotHealthEffects();
 	DamageEvaluation();
 	DamageInvalidNumbers();
 	DamageUnverifiedAttacker();

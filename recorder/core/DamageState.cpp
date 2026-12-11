@@ -83,9 +83,6 @@ namespace recorder
 
 	bool DamageState::StartWorld(Recorder& a_recorder, const Observation& a_observed, bool a_mainMenu, bool a_loadingMenu)
 	{
-		if (!a_recorder.Hooks().damageHook) {
-			return a_recorder.World(a_observed.epoch, a_mainMenu, a_loadingMenu);
-		}
 		std::lock_guard lock(_mutex);
 		if (!a_recorder.World(a_observed.epoch, a_mainMenu, a_loadingMenu)) {
 			return false;
@@ -151,6 +148,15 @@ namespace recorder
 			}
 		}
 		return decision;
+	}
+
+	HealthEffectSelection SelectHealthEffect(bool a_healthRelated, bool a_inactive, float a_magnitude,
+		std::size_t a_selected) noexcept
+	{
+		if (!a_healthRelated || a_inactive || !std::isfinite(a_magnitude) || a_magnitude == 0.0f) {
+			return HealthEffectSelection::skip;
+		}
+		return a_selected < 8 ? HealthEffectSelection::include : HealthEffectSelection::truncate;
 	}
 
 	std::vector<DotSummary> DamageState::TakeDue(const Observation& a_observed, Clock::time_point a_now)

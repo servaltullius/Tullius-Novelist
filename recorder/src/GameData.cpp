@@ -125,23 +125,19 @@ namespace recorder::plugin
 	{
 		static_assert(sizeof(RE::TESForm) == 0x20);
 		static_assert(offsetof(RE::TESForm, formID) == 0x14);
-		if (!a_pointer || (reinterpret_cast<std::uintptr_t>(a_pointer) & 7u) != 0) {
-			return nullptr;
-		}
-		std::array<std::byte, sizeof(RE::TESForm)> header;
-		if (!probe::text::CopyExact(a_pointer, header.data(), header.size())) {
-			return nullptr;
-		}
-		std::uintptr_t vtable = 0;
-		std::memcpy(&vtable, header.data(), sizeof(vtable));
 		const auto rdata = REL::Module::get().segment(REL::Segment::rdata);
-		if ((vtable & 7u) != 0 || vtable < rdata.address() || vtable - rdata.address() >= rdata.size()) {
-			return nullptr;
-		}
-		RE::FormID id = 0;
-		std::memcpy(&id, header.data() + offsetof(RE::TESForm, formID), sizeof(id));
-		const auto* live = id ? RE::TESForm::LookupByID(id) : nullptr;
-		return live == a_pointer ? live : nullptr;
+		return RegisteredForm(a_pointer, rdata.address(), rdata.size(),
+			[](const void* a_raw) -> std::optional<FormHeader> {
+				std::array<std::byte, sizeof(RE::TESForm)> bytes;
+				if (!probe::text::CopyExact(a_raw, bytes.data(), bytes.size())) {
+					return {};
+				}
+				FormHeader header{};
+				std::memcpy(&header.vtable, bytes.data(), sizeof(header.vtable));
+				std::memcpy(&header.id, bytes.data() + offsetof(RE::TESForm, formID), sizeof(header.id));
+				return header;
+			},
+			[](RE::FormID a_id) { return RE::TESForm::LookupByID(a_id); });
 	}
 
 	std::string Entity(const RE::TESForm& a_form)
@@ -238,6 +234,14 @@ namespace recorder::plugin
 	Object& Object::Form(std::string_view a_key, const RE::TESForm* a_form, const void* a_pointer)
 	{
 		return a_form ? Raw(a_key, Entity(*a_form)) : RawPointer(a_key, a_pointer);
+	}
+
+	Object& Object::FormId(std::string_view a_key, RE::FormID a_id, const RE::TESForm* a_form)
+	{
+		if (a_form) {
+			return Form(a_key, a_form);
+		}
+		return a_id ? Number(std::string(a_key) + "Id", a_id) : *this;
 	}
 
 	Object& Object::Flag(std::string_view a_key, bool a_value)
