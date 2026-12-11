@@ -16,6 +16,7 @@ import zlib
 REPO = Path(__file__).resolve().parents[2]
 CHECK = REPO / "tools/check_store.py"
 REPORT = REPO / "tools/report_stage12a.py"
+REPORT_12B = REPO / "tools/report_stage12b.py"
 TRACES = Path(__file__).with_name("traces")
 RUN = "a" * 32
 CHARACTER = "b" * 32
@@ -1014,6 +1015,567 @@ def trace_report_output(root):
           "comparison gates, zero duration/noCycles, and truncated tails OK")
 
 
+def stage12b_report(output):
+    player = {"key": "player", "name": "합성 플레이어"}
+    enemy = {"key": "ref=dyn:FF000001;base=Skyrim.esm:100", "name": "합성 적"}
+    other = {"key": "ref=dyn:FF000002;base=Skyrim.esm:100", "name": "합성 상대"}
+    item = {"key": "Skyrim.esm:123", "name": "합성 물건"}
+    noisy = {"key": "Test%20Noise.esp:ABC", "name": "합성 잡음 물건"}
+    ignored = {"key": "TEST%20Ignore.esp:ABC", "name": "합성 무시 효과"}
+    classes = {"damage": "detail", "damage.dot": "detail", "crisis": "critical", "hit": "detail",
+               "parry": "normal", "crit": "critical", "disarm": "critical", "kill": "critical",
+               "bowShot": "detail", "action": "detail", "spell.cast": "detail", "shout": "normal",
+               "effect": "detail", "soul.trap": "normal", "anim": "detail", "anim.actor": "detail",
+               "item": "normal", "consume": "normal", "poison.apply": "normal", "equip.combat": "detail",
+               "barter.merchant": "normal", "activate": "detail", "lock": "normal", "lock.picked": "normal",
+               "pickpocket": "normal", "chest": "detail", "furniture": "detail", "stat": "normal",
+               "stat.baseline": "normal", "player.state": "normal", "menu": "low", "baseline": "critical",
+               "combat": "normal"}
+    rows = []
+    file_time = datetime.fromisoformat("2026-01-01T00:00:08+00:00").timestamp()
+
+    def add(event_type, ms, **data):
+        seq = len(rows) + 1
+        rows.append({"k": "ev", "seq": seq, "ms": ms, "gt": 0, "t": event_type, "c": classes[event_type], "d": data})
+        return seq
+
+    def records(events, run=RUN, **metadata):
+        lines = [dict(header(run), plugin="0.3.0", **metadata)]
+        last = 0
+        for row in events:
+            if row["k"] == "gap":
+                first = last + 1
+                last += sum(row["n"].values())
+                lines.append(dict(row, first=first, last=last))
+            else:
+                last += 1
+                lines.append(dict(row, seq=last))
+        return [*lines, end(last)]
+
+    def run_case(name, events, expected=0, *, options=(), other=None, open_run=False):
+        lines = records(events)
+        _, path = fixture(output, name, lines[:-1] if open_run else lines, other)
+        os.utime(path, (file_time, file_time))
+        result = command([sys.executable, "-B", REPORT_12B, "--run-file", path, "--json", *options],
+                         expected, quiet=True)
+        return {row["item"]: row for row in json.loads(result)["results"]}
+
+    def require(result, expected, evidence=None):
+        for item_name, status in expected.items():
+            actual = result[item_name]
+            if actual["status"] != status:
+                raise ValueError(f"B2 {item_name}: expected {status}, got {actual}")
+            if evidence and item_name in evidence:
+                wanted = evidence[item_name]
+                if not any(all(entry.get(key) == value for key, value in wanted.items())
+                           for entry in actual["evidence"]):
+                    raise ValueError(f"B2 {item_name}: missing evidence {wanted}, got {actual}")
+
+    add("baseline", 1500)
+    baseline_seq = add("stat.baseline", 1500, stats={"Locks Picked": 0, "Pockets Picked": 0,
+                                                   "Chests Looted": 0, "Synthetic Stat": -1})
+    hit_seq = add("damage", 1510, target=player, attacker=enemy, reported=-55, hpAfter=45, hpMax=100, bigHit=True)
+    rows[hit_seq - 1]["c"] = "critical"
+    rearm_seqs, recovery_seqs = [], []
+    for band, low, recovery, start in ((50, 45, 0.55, 1510), (25, 20, 0.30, 2100), (10, 5, 0.15, 2700)):
+        add("crisis", start, band=band, hpAfter=low, hpMax=100, attacker=enemy)
+        recovery_seqs.append(add("consume", start + 50, actor=player, item=item, kind="potion",
+                                 hpPct=recovery, mpPct=None, spPct=1.15))
+        rearm_seqs.append(add("crisis", start + 560, band=band, hpAfter=low, hpMax=100, attacker=enemy))
+    dot = dict(target=player, attacker=enemy, ticks=4, total=-1.2, minHpAfter=4, hpMax=100)
+    add("damage.dot", 3270, **dot)
+    add("damage.dot", 3280, **{**dot, "attacker": other})
+    add("hit", 3289, target=player, cause=enemy, sourceId=123, power=False, sneak=False, bash=False, blocked=True)
+    parry_seq = add("parry", 3290, target=player, sourceId=1)
+    add("parry", 3291, target=enemy, sourceId=2, grade="perfect", shield=False, who="npc")
+    second_parry = add("parry", 3341, target=player, sourceId=1)
+    add("crit", 3350, aggressor=player, weapon=item, sneakHit=False)
+    add("disarm", 3360, source=enemy, target=player)
+    state_seq = add("player.state", 3370, what="killMove", value=True, baseline=False)
+    kill_seq = add("kill", 3380, killer=player, victim=enemy)
+    add("player.state", 3390, what="killMove", value=False, baseline=False)
+    full_seq = add("bowShot", 3400, weapon=item, ammoId=1, fullDraw=True)
+    short_seq = add("bowShot", 3410, weapon=item, ammo=item, fullDraw=False)
+    add("action", 3420, actor=player, type=5, slot=0, source=item)
+    cancel_seq = add("anim", 3430, id="player", tag="blockStartOut", lagMs=1)
+    add("anim", 3440, id="player", tag="bowDrawStart", lagMs=1)
+    canceled_shot = add("bowShot", 3450, weapon=item, ammo=item, fullDraw=False)
+    add("spell.cast", 3460, caster=player, spell=item)
+    add("shout", 3470, shout=item)
+    add("soul.trap", 3480, trapper=player, target=enemy)
+    for index, classification in enumerate(("detrimental", "restore", "invisibility", "buff")):
+        effect = dict(item, key=f"Skyrim.esm:{200 + index:X}")
+        add("effect", 3600 + index, target=player, caster=enemy, effect=effect, classification=classification)
+    mapping_seq = add("anim.actor", 3700, id="FF000001", actor=enemy)
+    enemy_tag_seq = add("anim", 3710, id="FF000001", tag="weaponSwing", lagMs=8)
+    add("anim", 4080, id="player", tag="blockStop", lagMs=200)
+    player_tag_seq = add("anim", 4400, id="player", tag="weaponSwing", lagMs=10)
+    add("poison.apply", 4500)
+    add("equip.combat", 4550, actor=player, item=item, equipped=False)
+    open_seq = add("menu", 4600, name="BarterMenu", opening=True)
+    merchant_seq = add("barter.merchant", 4601, merchant=enemy)
+    noise_seq = add("item", 4640, item=noisy, count=1, to=player, noise=True)
+    item_seq = add("item", 4650, itemId=15, count=15, to=player, **{"from": enemy})
+    close_seq = add("menu", 4700, name="BarterMenu", opening=False)
+    add("activate", 4800, target=enemy, sneaking=True)
+    add("lock", 4900, target=item, locked=True, level=25)
+    add("lock", 5000, target=item, locked=False)
+    lock_stat_seq = add("stat", 5100, stat="Locks Picked", value=1)
+    lock_seq = add("lock.picked", 5200)
+    pick_seq = add("pickpocket", 5300, numItems=1)
+    pick_item_seq = add("item", 5350, item=item, count=1, to=player, **{"from": enemy})
+    pick_stat_seq = add("stat", 5400, stat="Pockets Picked", value=1)
+    add("stat", 5500, stat="Chests Looted", value=1)
+    add("chest", 5500)
+    enter_seq = add("furniture", 5600, furniture=item, entering=True, benchType=5)
+    exit_seq = add("furniture", 5700, furniture=item, entering=False)
+    sneaking_seq = add("player.state", 5800, what="sneaking", value=True, baseline=True)
+    rows[sneaking_seq - 1]["c"] = "low"
+    searching_seq = add("combat", 5900, actor=enemy, target=player, state=2)
+    detected_seq = add("combat", 6000, actor=enemy, target=player, state=1)
+    add("damage.dot", 8270, **dot)
+
+    root, run_path = fixture(output, "b2-pass", records(rows)[:-1],
+                             records([rows[0], rows[baseline_seq - 1], dict(rows[mapping_seq - 1], ms=7550)],
+                                     run=PARENT, at="2026-01-01T00:00:09.600Z"))
+    health = {"adapters": {
+        "EffectIgnorePlugins": {"Test Ignore.esp": {"kind": "plugin", "loaded": True, "hits": 9}},
+        "ItemNoisePlugins": {"Test Noise.esp": {"kind": "plugin", "loaded": True, "hits": 1}},
+        "ParryPlugin": {"TestParry.esp": {"kind": "plugin", "loaded": False, "hits": 0}},
+        "AnimTags": {"weaponSwing": {"kind": "tag", "loaded": None, "hits": 2}},
+    }, "statBaseline": "recorded", "barterMerchantMissing": 0}
+    health_path = root / "health.json"
+    health_path.write_text(json.dumps(health), encoding="utf-8")
+    for path in (run_path, health_path):
+        os.utime(path, (file_time, file_time))
+    log = root / "synthetic.log"
+    log.write_text("2025-12-31T23:58:00.000Z TulliusNovelist 0.3.0 runtime test enabled=true\n"
+                   "2025-12-31T23:59:00.000Z Animation enemy graph limit reached (max=45, occurrences=1)\n"
+                   "2025-12-31T23:59:58.500Z TulliusNovelist 0.3.0 runtime test enabled=true\n"
+                   "2026-01-01T00:00:04.000Z Animation enemy graph limit reached (max=32, occurrences=1)\n"
+                   "2026-01-01T00:00:09.500Z TulliusNovelist 0.3.0 runtime test enabled=true\n"
+                   "2026-01-01T00:00:10.000Z Animation enemy graph limit reached (max=45, occurrences=1)\n",
+                   encoding="utf-8")
+    trace = root / "trace.jsonl"
+    trace_header = {"type": "header", "schema": 1, "mode": "recorder", "runtime": "test",
+                    "startedUtc": "2025-12-31T23:59:58.500000Z", "startedQpc": 1000, "qpcHz": 1000}
+    trace_rows = [trace_header, {"type": "call", "metric": "race.switch", "seq": 2, "qpc": 4500},
+                  {"type": "call", "metric": "race.switch", "seq": 3, "qpc": 5000},
+                  {"type": "status", "qpc": 9900, "dropped": 0, "pending": 0}]
+    trace.write_text("".join(json.dumps(row) + "\n" for row in trace_rows), encoding="utf-8")
+    optional = ("--health", health_path, "--log", log, "--trace", trace)
+    cmd = [sys.executable, "-B", REPORT_12B]
+    report = json.loads(command([*cmd, root, "--since", "2026-01-01T09:00:00+09:00", "--run", RUN,
+                                 "--log", log, "--trace", trace, "--json"], quiet=True))
+    if [run["run"] for run in report["runs"]] != [RUN]:
+        raise ValueError("B2 store selection did not apply --since and --run")
+    passing = {row["item"]: row for row in report["results"]}
+    expected = {item_name: "통과" for item_name in passing}
+    expected["adapters.ParryPlugin/TestParry.esp"] = "미관측"
+    expected.update({"crisis.rearm": "판정 불가", "anim.raceSwitch": "판정 불가"})
+    require(passing, expected, {
+        "crisis.rearm": {"seq": rearm_seqs[-1], "previousSeq": recovery_seqs[-1] - 1, "band": 10},
+        "kill.killMove": {"seq": kill_seq, "stateSeq": state_seq},
+        "bowShot.sequence": {"seq": short_seq, "previousSeq": full_seq, "afterCancelSeq": canceled_shot},
+        "bowShot.afterCancel": {"seq": canceled_shot, "cancelSeq": cancel_seq},
+        "anim.limit": {"logLine": 4, "max": 32},
+        "anim.raceSwitch": {"seq": player_tag_seq, "traceSeq": 3},
+        "barter.merchant": {"seq": item_seq, "merchantSeq": merchant_seq, "openSeq": open_seq, "closeSeq": close_seq},
+        "lock.picked": {"seq": lock_seq, "statSeq": lock_stat_seq, "intervalMs": -100.0},
+        "pickpocket": {"seq": pick_seq, "statSeq": pick_stat_seq, "itemSeq": pick_item_seq, "intervalMs": 100.0},
+        "furniture": {"seq": exit_seq, "enterSeq": enter_seq},
+        "sneaking.detected": {"seq": detected_seq, "previousSeq": searching_seq, "stateSeq": sneaking_seq},
+    })
+    if (passing["crisis.rearm"]["count"] != 3 or passing["anim.raceSwitch"]["count"] != 1
+            or passing["anim.limit"]["count"] != 1):
+        raise ValueError("B2 rearm, race switch or log scope counted unexpected evidence")
+    table = command([*cmd, "--run-file", run_path, *optional], quiet=True)
+    if ("영역 | 항목 | 결과 | 개수 | 이유와 근거" not in table or
+            f"seq={item_seq} 상인 seq={merchant_seq} 열림 seq={open_seq} 닫힘 seq={close_seq}" not in table):
+        raise ValueError(table)
+
+    second = run_path.parent / f"20260101-000001-{PARENT}.jsonl"
+    flat = output / "copied-run.jsonl"
+    flat.write_bytes(run_path.read_bytes())
+    for inputs in (("--run-file", flat, second), ("--run-file", flat, "--run-file", second)):
+        multi = json.loads(command([*cmd, *inputs, "--json"], quiet=True))
+        if {run["run"] for run in multi["runs"]} != {RUN, PARENT}:
+            raise ValueError("B2 flat file or multiple run-file inputs did not select both runs")
+        require({row["item"]: row for row in multi["results"]}, {"anim.actor": "통과", "stat.baseline": "통과"})
+
+    empty = run_case("b2-empty", [])
+    unavailable = {"effect.ignore", "anim.limit", "anim.raceSwitch", "adapters", "statBaseline", "barterMerchantMissing",
+                   "item.noise"}
+    require(empty, {name: "판정 불가" if name in unavailable else "미관측" for name in empty})
+    if any("입력 없음" not in empty[name]["reason"] for name in unavailable):
+        raise ValueError("B2 omitted auxiliary inputs must identify the missing file")
+    filters = json.loads(command([*cmd, root, "--runs", RUN, "--since", "2026-01-01T00:00:00.001Z", "--json"],
+                                 quiet=True))
+    if filters["runs"]:
+        raise ValueError("B2 selected an execution earlier than --since")
+    require({row["item"]: row for row in filters["results"]}, {"effect.ignore": "판정 불가"})
+
+    def invalid_rows(kind, reason, **changes):
+        source = next(row for row in rows if row["t"] == kind)
+        row = dict(source, **changes)
+        return row, reason
+
+    structural_cases = [
+        invalid_rows("damage", "critical", c="detail"),
+        invalid_rows("damage.dot", "d.ticks", d=dict(dot, ticks=True)),
+        invalid_rows("crisis", "발동 조건", d={"band": 25, "hpAfter": 30, "hpMax": 100, "attacker": None}),
+        invalid_rows("hit", "d.blocked", d={"target": player, "cause": enemy, "power": True, "sneak": True,
+                                          "bash": False, "blocked": 1}),
+        invalid_rows("crit", "d.sneakHit", d={"aggressor": player, "weapon": item}),
+        invalid_rows("disarm", "참여 개체", d={"source": "wrong", "target": None}),
+        invalid_rows("kill", "참여 개체", d={"killer": None, "victim": "wrong"}),
+        invalid_rows("bowShot", "d.fullDraw", d={"fullDraw": 1, "weapon": item, "ammo": item}),
+        invalid_rows("action", "d.slot", d={"actor": player, "type": 7, "slot": 3, "source": item}),
+        invalid_rows("spell.cast", "d.spellId", d={"caster": player, "spellId": "1234"}),
+        invalid_rows("shout", "d.shoutRaw", d={"shoutRaw": 123}),
+        invalid_rows("effect", "d.classification", d={"target": player, "effect": item, "classification": "other"}),
+        invalid_rows("soul.trap", "d.trapper", d={"trapper": False, "target": enemy}),
+        invalid_rows("anim", "d.lagMs", d={"id": "player", "tag": "blockStop", "lagMs": -1}),
+        invalid_rows("item", "d.noise", d={"item": noisy, "count": 1, "to": player, "noise": False}),
+        invalid_rows("consume", "d.hpPct", d={"actor": player, "item": item, "kind": "food",
+                                           "hpPct": "0.5", "mpPct": None, "spPct": 0.0}),
+        invalid_rows("poison.apply", "빈 객체", d={"target": enemy}),
+        invalid_rows("equip.combat", "0x1F4",
+                     d={"actor": player, "item": {"key": "Skyrim.esm:0001f4", "name": ""}, "equipped": True}),
+        invalid_rows("barter.merchant", "d.merchantRaw 금지", d={"merchantRaw": "0x123"}),
+        invalid_rows("activate", "d.sneaking", d={"target": item, "sneaking": "yes"}),
+        invalid_rows("lock", "d.level", d={"target": item, "locked": True}),
+        invalid_rows("stat", "d.value", d={"stat": "Locks Picked", "value": False}),
+    ]
+    bad_schema = run_case("b2-schema", [row for row, _ in structural_cases], 1)
+    for seq, (source, fragment) in enumerate(structural_cases, 1):
+        item_name = "item.noise" if source["t"] == "item" else source["t"]
+        require(bad_schema, {item_name: "이상"}, {item_name: {"seq": seq}})
+        if fragment not in bad_schema[item_name]["evidence"][0]["reason"]:
+            raise ValueError(f"B2 {item_name} did not explain evidence: {bad_schema[item_name]}")
+    require(bad_schema, dict.fromkeys(("damage.bigHit", "kill.killMove", "anim.player"), "이상"))
+    require(bad_schema, {"crisis.rearm": "미관측"})
+
+    bad_log = root / "bad-limit.log"
+    bad_log.write_text(log.read_text(encoding="utf-8").replace("max=32", "max=33"), encoding="utf-8")
+    bad_health = root / "bad-health.json"
+    bad_health.write_text(json.dumps({"adapters": {**health["adapters"], "ParryPlugin": {
+        "TestParry.esp": {"kind": "plugin", "loaded": False, "hits": 1}}},
+        "statBaseline": "failed", "barterMerchantMissing": 1}), encoding="utf-8")
+    os.utime(bad_health, (file_time, file_time))
+    broken = [dict(row) for row in rows]
+    broken[second_parry - 1]["ms"] = 3340
+    broken[enemy_tag_seq - 1]["d"] = dict(broken[enemy_tag_seq - 1]["d"], id="FF000003")
+    broken[player_tag_seq - 1]["d"] = dict(broken[player_tag_seq - 1]["d"], tag=42)
+    broken[noise_seq - 1]["d"] = {"item": noisy, "count": 1, "to": player}
+    broken[-1]["ms"] = 7000
+    broken.extend((
+        dict(rows[mapping_seq - 1], ms=7800),
+        dict(rows[enter_seq - 1], ms=7900),
+        dict(rows[enter_seq - 1], ms=8000),
+        dict(rows[baseline_seq - 1], ms=8100),
+        dict(rows[merchant_seq - 1], ms=8200),
+        dict(next(row for row in rows if row["t"] == "effect"), ms=8300,
+             d={"target": player, "effect": ignored, "classification": "restore"}),
+        dict(rows[lock_seq - 1], ms=8400),
+        dict(rows[pick_seq - 1], ms=8500),
+        dict(next(row for row in rows if row["t"] == "chest"), ms=8600),
+        dict(rows[hit_seq - 1], ms=8700, c="detail",
+             d={"target": player, "attacker": enemy, "reported": -0.25, "hpAfter": 5, "hpMax": 100}),
+    ))
+    bad_logic = run_case("b2-joins", broken, 1, options=("--health", bad_health, "--log", bad_log, "--trace", trace),
+                         open_run=True)
+    require(bad_logic, dict.fromkeys(("damage", "parry", "effect.ignore", "anim.player", "anim.enemy", "anim.actor",
+                                    "anim.limit", "item.noise", "barter.merchant",
+                                    "furniture", "stat.baseline", "adapters", "adapters.ParryPlugin/TestParry.esp",
+                                    "statBaseline", "barterMerchantMissing"), "이상"),
+            {"parry": {"seq": second_parry, "previousSeq": parry_seq, "intervalMs": 50.0},
+             "anim.enemy": {"seq": enemy_tag_seq},
+             "item.noise": {"seq": noise_seq}})
+    require(bad_logic, {"damage.dot": "판정 불가", "anim.raceSwitch": "미관측", "lock.picked": "판정 불가",
+                        "pickpocket": "판정 불가", "chest": "통과", "chest.stat": "판정 불가"})
+
+    # The same enemy ID in a separate run cannot resolve a tag in this run.
+    orphan = run_case("b2-other-run-orphan", [rows[enemy_tag_seq - 1]], 1,
+                      other=records([rows[mapping_seq - 1]], run=PARENT, at="2026-01-01T00:00:01Z"),
+                      options=("--run-file", output / "b2-other-run-orphan" / "runs" / "2026-01" / second.name))
+    require(orphan, {"anim.enemy": "이상"}, {"anim.enemy": {"run": RUN, "seq": 1}})
+
+    def case(name, events, expected, *, code=0, evidence=None, **kwargs):
+        try:
+            result = run_case(name, events, code, **kwargs)
+            require(result, expected, evidence)
+        except ValueError as error:
+            raise ValueError(f"{name}: {error}") from error
+        return result
+
+    def row(seq, **edits):
+        return dict(rows[seq - 1], **edits)
+
+    def gap(**counts):
+        return {"k": "gap", "n": counts}
+
+    # 1. A window must have both a merchant and a non-noise item or gold transfer.
+    noise_window = [row(seq) for seq in (open_seq, merchant_seq, noise_seq, close_seq)]
+    case("r01-noise-only", noise_window, {"barter.merchant": "미관측"},
+         evidence={"barter.merchant": {"openSeq": 1, "closeSeq": 4, "reason": "잡음을 제외한 물품·금화 이동 미관측"}})
+    real_window = [row(seq) for seq in (open_seq, merchant_seq, item_seq, close_seq)]
+    self_move = row(item_seq, d={"from": player, "to": player, "item": item, "count": 1})
+    case("r01-player-self-transfer", [*real_window[:2], self_move, real_window[-1]], {"barter.merchant": "미관측"},
+         evidence={"barter.merchant": {"openSeq": 1, "closeSeq": 4, "reason": "잡음을 제외한 물품·금화 이동 미관측"}})
+    later_noise = [dict(event, ms=event["ms"] + 200) for event in noise_window]
+    case("r01-missing-transfer", real_window + later_noise, {"barter.merchant": "미관측"},
+         evidence={"barter.merchant": {"openSeq": 5, "closeSeq": 8}})
+    case("r01-missing-merchant", real_window + [dict(event, ms=event["ms"] + 200)
+                                                for event in (real_window[0], real_window[2], real_window[3])],
+         {"barter.merchant": "판정 불가"},
+         evidence={"barter.merchant": {"openSeq": 5, "reason": "거래창 안의 상인 개체 미관측"}})
+
+    # 2. A different run's adapter settings cannot create a leak or a positive hit.
+    health_items = dict.fromkeys(("effect.ignore", "item.noise", "adapters", "statBaseline",
+                                  "barterMerchantMissing"), "판정 불가")
+    effect_row = next(event for event in rows if event["t"] == "effect")
+    leak = dict(effect_row, d={"target": player, "effect": ignored, "classification": "restore"})
+    unmarked = row(noise_seq, d={"item": noisy, "count": 1, "to": player})
+    diagnostics = ("--health", health_path, "--log", log)
+    case("r02-no-process", [leak, unmarked], health_items, options=("--health", health_path), open_run=True)
+    closed_flat = output / "r02-unproven-last-run.jsonl"
+    closed_flat.write_bytes(b"".join(crc_line(entry) for entry in records([rows[0], leak, unmarked])))
+    os.utime(closed_flat, (file_time, file_time))
+    flat_report = json.loads(command([*cmd, "--run-file", closed_flat, *diagnostics, "--json"], quiet=True))
+    require({entry["item"]: entry for entry in flat_report["results"]}, health_items)
+    prior_store, prior_path = fixture(output, "r02-earlier-run", records([rows[0], leak, unmarked]),
+                                      records([row(mapping_seq, ms=6500)], run=PARENT, at="2026-01-01T00:00:05Z"))
+    for path in (prior_path, prior_path.with_name(second.name)):
+        os.utime(path, (file_time, file_time))
+    prior_report = json.loads(command([*cmd, prior_store, "--run", RUN, *diagnostics, "--json"], quiet=True))
+    require({entry["item"]: entry for entry in prior_report["results"]}, health_items)
+    inherited_health = root / "inherited-health.json"
+    inherited_health.write_text(json.dumps(dict(health, barterMerchantMissing=1)), encoding="utf-8")
+    os.utime(inherited_health, (file_time, file_time))
+    last_report = json.loads(command([*cmd, prior_store, "--run", PARENT, "--health", inherited_health,
+                                      "--log", log, "--json"], quiet=True))
+    last_findings = {entry["item"]: entry for entry in last_report["results"]}
+    require(last_findings, {item_name: "판정 불가" for item_name in health_items if item_name != "item.noise"})
+    require(last_findings, {f"adapters.{group}/{name}": "판정 불가"
+                            for group, table in health["adapters"].items() for name in table})
+    multi_report = json.loads(command([*cmd, prior_store, *diagnostics, "--json"], quiet=True))
+    require({entry["item"]: entry for entry in multi_report["results"]}, health_items)
+    stale = root / "stale-health.json"
+    stale.write_bytes(health_path.read_bytes())
+    os.utime(stale, (file_time + 65, file_time + 65))
+    case("r02-stale-health", [rows[0], leak, unmarked], health_items,
+         options=("--health", stale, "--log", log), open_run=True)
+
+    # 3. A quiet interval in the event stream cannot establish acceptance of a recovery sample.
+    recovery = row(recovery_seqs[0])
+    prior_crisis = row(recovery_seqs[0] - 1)
+    next_crisis = row(rearm_seqs[0])
+    damage = row(hit_seq, ms=recovery["ms"] + 250, c="detail",
+                 d={"target": player, "attacker": enemy, "reported": -30, "hpAfter": 40, "hpMax": 100})
+    before_rearm = prior_crisis, recovery
+    case("r03-interrupted-recovery", [*before_rearm, damage, next_crisis], {"crisis.rearm": "판정 불가"})
+    case("r03-no-quiet-window", [*before_rearm, dict(next_crisis, ms=recovery["ms"] + 500)],
+         {"crisis.rearm": "판정 불가"})
+    case("r03-damage-gap", [*before_rearm, gap(damage=1), next_crisis], {"crisis.rearm": "판정 불가"})
+    case("r03-earlier-quiet-sample", [*before_rearm, dict(recovery, ms=2200), gap(damage=1),
+                                     dict(next_crisis, ms=3070)], {"crisis.rearm": "판정 불가"},
+         evidence={"crisis.rearm": {"seq": 5, "previousSeq": 1, "band": 50}})
+    loading = row(open_seq, ms=recovery["ms"] + 100, d={"name": "Loading Menu", "opening": False})
+    case("r03-normal-loading-menu", [*before_rearm, loading, next_crisis], {"crisis.rearm": "판정 불가"},
+         evidence={"crisis.rearm": {"seq": 4, "previousSeq": 1}})
+    load_trace = root / "failed-load.jsonl"
+    load_trace.write_text("".join(json.dumps(entry) + "\n" for entry in (
+        trace_header, {"type": "call", "metric": "load", "qpc": 2700},
+        trace_rows[-1])), encoding="utf-8")
+    from_trace = case("r03-failed-load-trace-only", [rows[0], *before_rearm, next_crisis], {"crisis.rearm": "미관측"},
+                      options=("--log", log, "--trace", load_trace))
+    if from_trace["crisis.rearm"]["count"]:
+        raise ValueError("r03-failed-load-trace-only: recovery must not join across a trace-only loading boundary")
+
+    # 4. Two nearby submissions can share a poll. One summary cannot test spacing.
+    dot_row = rows[-1]
+    case("r04-no-pair", [dot_row], {"damage.dot": "미관측"})
+    case("r04-one-poll", [dict(dot_row, ms=3000), dict(dot_row, ms=3300)], {"damage.dot": "판정 불가"},
+         evidence={"damage.dot": {"previousSeq": 1, "seq": 2, "intervalMs": 300}})
+    case("r04-delayed-poll", [dict(dot_row, ms=5500), dict(dot_row, ms=10025)], {"damage.dot": "판정 불가"},
+         evidence={"damage.dot": {"previousSeq": 1, "seq": 2, "intervalMs": 4525}})
+    case("r04-poll-margin", [dict(dot_row, ms=3000), dict(dot_row, ms=7750)], {"damage.dot": "판정 불가"})
+
+    # 5. Both a complete interval and continuous state are required for a kill join.
+    state, kill, close = (row(seq) for seq in (state_seq, kill_seq, kill_seq + 1))
+    case("r05-open-interval", [state, kill], {"kill.killMove": "판정 불가"}, open_run=True)
+    case("r05-state-gap", [state, gap(**{"player.state": 1}), kill, close], {"kill.killMove": "판정 불가"},
+         evidence={"kill.killMove": {"seq": 1, "closeSeq": 4}})
+
+    # 6. Stat rows need a predecessor, and theft needs a confirmed actor-to-player item transfer.
+    lock_baseline = [rows[0], row(baseline_seq)]
+    case("r06-unchanged-stat", [*lock_baseline, row(lock_stat_seq, d={"stat": "Locks Picked", "value": 0}),
+                               row(lock_seq)], {"lock.picked": "판정 불가"})
+    case("r06-stat-no-previous", [row(lock_stat_seq), row(lock_seq)], {"lock.picked": "판정 불가"})
+    case("r06-stat-with-predecessor", [row(lock_stat_seq), row(lock_seq),
+                                      row(lock_stat_seq, ms=5210, d={"stat": "Locks Picked", "value": 2})],
+         {"lock.picked": "통과"}, evidence={"lock.picked": {"statSeq": 3, "previousSeq": 1}})
+    pocket = [*lock_baseline, row(mapping_seq), row(pick_seq)]
+    case("r06-theft-no-transfer", [*pocket, row(pick_stat_seq)], {"pickpocket": "판정 불가"})
+    case("r06-theft-wrong-direction", [*pocket, row(pick_item_seq, d={"from": player, "to": enemy,
+                                                                  "item": item, "count": 1}), row(pick_stat_seq)],
+         {"pickpocket": "판정 불가"})
+    case("r06-theft-from-container", [*pocket, row(pick_item_seq, d={"from": item, "to": player,
+                                                                  "item": item, "count": 1}), row(pick_stat_seq)],
+         {"pickpocket": "판정 불가"})
+    case("r06-theft-actor-key-alone", [*lock_baseline, row(pick_seq), row(pick_item_seq), row(pick_stat_seq)],
+         {"pickpocket": "통과"}, evidence={"pickpocket": {"seq": 3, "itemSeq": 4, "statSeq": 5}})
+    case("r06-theft-noise-item", [*pocket, row(pick_item_seq, d=dict(row(pick_item_seq)["d"], noise=True)),
+                                 row(pick_stat_seq)], {"pickpocket": "통과"})
+    chest = next(event for event in rows if event["t"] == "chest")
+    case("r06-chest-notification-alone", [chest], {"chest": "통과", "chest.stat": "판정 불가"})
+
+    # 7. Two different pieces of furniture cannot both be open.
+    enter, leave = row(enter_seq), row(exit_seq)
+    another_enter = row(enter_seq, ms=5650, d={"furniture": other, "entering": True})
+    another_leave = row(exit_seq, ms=5750, d={"furniture": other, "entering": False})
+    case("r07-overlapping-furniture", [enter, another_enter, leave, another_leave], {"furniture": "이상"}, code=1,
+         evidence={"furniture": {"seq": 2, "previousSeq": 1}})
+    case("r07-possible-missing-exit", [enter, gap(furniture=1), another_enter, another_leave],
+         {"furniture": "판정 불가"})
+    case("r07-gap-between-pair", [enter, gap(furniture=1), leave], {"furniture": "판정 불가"})
+    raw_enter = row(enter_seq, d={"furnitureRaw": "0x123", "entering": True})
+    raw_leave = row(exit_seq, d={"furnitureRaw": "0x123", "entering": False})
+    for name, pair in (("raw-enter", [raw_enter, leave]), ("raw-exit", [enter, raw_leave]),
+                       ("both-raw", [raw_enter, raw_leave])):
+        case(f"r07-{name}", pair, {"furniture": "판정 불가"},
+             evidence={"furniture": {"seq": 2, "enterSeq": 1, "reason": "furnitureRaw가 있어 가구 키를 대조할 수 없음"}})
+
+    # 8. Unselected starts still bound log and trace evidence.
+    boundary_log = root / "boundary.log"
+    boundary_log.write_text(
+        "2025-12-31T23:59:58.500Z TulliusNovelist 0.3.0 runtime test enabled=true\n"
+        "2025-12-31T23:59:59.750Z Animation enemy graph limit reached (max=45, occurrences=1)\n"
+        "2026-01-01T00:00:05.750Z Animation enemy graph limit reached (max=45, occurrences=1)\n"
+        "2026-01-01T00:00:06.250Z Animation enemy graph limit reached (max=45, occurrences=1)\n", encoding="utf-8")
+    early = [entry for entry in rows if entry["ms"] <= 6000] + [dict(event(1), ms=7400)]
+    boundary_store, boundary_path = fixture(output, "r08-log-boundary", records(early),
+                                            records([rows[-1]], run=PARENT, at="2026-01-01T00:00:06Z"))
+    for inputs in ((boundary_store, "--run", RUN), ("--run-file", boundary_path)):
+        log_report = json.loads(command([*cmd, *inputs, "--log", boundary_log, "--json"], quiet=True))
+        log_result = {entry["item"]: entry for entry in log_report["results"]}
+        require(log_result, {"anim.limit": "판정 불가"})
+        if [entry["logLine"] for entry in log_result["anim.limit"]["evidence"]] != [2, 3, 4]:
+            raise ValueError("r08-log-boundary: exact 250 ms limits must have no run assignment")
+    late_limit = root / "flat-limit.log"
+    late_limit.write_text("2025-12-31T23:59:58.500Z TulliusNovelist 0.3.0 runtime test enabled=true\n"
+                          "2026-01-01T00:00:03.750Z Animation enemy graph limit reached (max=32, occurrences=1)\n",
+                          encoding="utf-8")
+    catalog, catalog_path = fixture(output, "r08-flat-next", records([rows[0], dict(event(1), ms=5000)]),
+                                    records([dict(event(1), ms=5050)], run=PARENT, at="2026-01-01T00:00:03.550Z"))
+    flat_prior = output / "r08-flat-prior.jsonl"
+    flat_prior.write_bytes(catalog_path.read_bytes())
+    for inputs in ((catalog, "--run", RUN), ("--run-file", flat_prior)):
+        result = json.loads(command([*cmd, *inputs, "--log", late_limit, "--json"], quiet=True))
+        require({entry["item"]: entry for entry in result["results"]}, {"anim.limit": "판정 불가"})
+    for name, replacement, log_option in (
+        ("dropped", dict(trace_rows[-1], dropped=1), ("--log", log)),
+        ("pending", dict(trace_rows[-1], pending=1), ("--log", log)),
+        ("no-status", {"type": "call", "metric": "poll", "qpc": 9900}, ("--log", log)),
+        ("no-log", trace_rows[-1], ()),
+    ):
+        bad_trace = root / f"{name}.jsonl"
+        bad_trace.write_text("".join(json.dumps(entry) + "\n" for entry in [*trace_rows[:-1], replacement]),
+                             encoding="utf-8")
+        result = case(f"r08-trace-{name}", rows, {"anim.raceSwitch": "판정 불가"},
+                      options=("--trace", bad_trace, *log_option))
+        if name == "pending" and (result["anim.raceSwitch"]["count"] or
+                                  "pending=1" not in result["anim.raceSwitch"]["reason"]):
+            raise ValueError(f"r08-trace-pending: expected incomplete trace evidence, got {result['anim.raceSwitch']}")
+
+    clipped_trace = root / "clipped.jsonl"
+    clipped_trace.write_text("".join(json.dumps(entry) + "\n" for entry in (
+        trace_header, {"type": "call", "metric": "race.switch", "seq": 2, "qpc": 4990}, trace_rows[-1])),
+        encoding="utf-8")
+    clipped, _ = fixture(output, "r08-trace-next", records([dict(rows[0], ms=1600), row(player_tag_seq, ms=4000)]),
+                         records([rows[-1]], run=PARENT, at="2026-01-01T00:00:02.450Z"))
+    clipped_report = json.loads(command([*cmd, clipped, "--run", RUN, "--log", log, "--trace", clipped_trace,
+                                         "--json"], quiet=True))
+    require({entry["item"]: entry for entry in clipped_report["results"]}, {"anim.raceSwitch": "미관측"})
+
+    # 9. Test the field combinations and baseline order independently.
+    ignored_damage = {"target": player, "attacker": None, "hpAfter": 100, "hpMax": 100,
+                      "reported": 0, "ignored": True}
+    case("r09-valid-ignored", [row(hit_seq, c="detail", d=dict(ignored_damage, hpAfter=hp))
+                               for hp in (99.99, 100, 100.5)], {"damage": "통과"})
+    for name, edits in (("attacker", {"attacker": enemy}), ("unverified", {"attackerUnverified": True}),
+                         ("null-health", {"hpAfter": None}), ("partial-health", {"hpAfter": 50}),
+                         ("below-tolerance", {"hpAfter": 99.989})):
+        case(f"r09-ignored-{name}", [row(hit_seq, c="detail", d=dict(ignored_damage, **edits))],
+             {"damage": "이상"}, code=1)
+    case("r09-dynamic-runtime-id", [row(mapping_seq, d={"id": "FF000001", "actor": other}), row(enemy_tag_seq)],
+         {"anim.actor": "이상", "anim.enemy": "이상"}, code=1)
+    case("r09-baseline-order", [row(baseline_seq), rows[0]], {"stat.baseline": "이상"}, code=1)
+    case("r09-baseline-gap", [gap(baseline=1), row(baseline_seq)], {"stat.baseline": "판정 불가"})
+
+    # 10. Classification changes do not create a new target/caster/effect window.
+    repeated = dict(effect_row, ms=effect_row["ms"] + 1, d=dict(effect_row["d"], classification="buff"))
+    case("r10-repeat-effect", [effect_row, repeated], {"effect": "이상"}, code=1,
+         evidence={"effect": {"seq": 2, "previousSeq": 1, "intervalMs": 1}})
+    for name, boundary in (("loading-menu", dict(loading, ms=effect_row["ms"])), ("menu-gap", gap(menu=1))):
+        case(f"r10-{name}-keeps-window", [effect_row, boundary, repeated], {"effect": "이상"}, code=1,
+             evidence={"effect": {"seq": 3, "previousSeq": 1, "intervalMs": 1}})
+    effect_trace = root / "effect-revert.jsonl"
+    effect_trace.write_text("".join(json.dumps(entry) + "\n" for entry in (
+        trace_header, {"type": "call", "metric": "revert", "qpc": 4650}, trace_rows[-1])), encoding="utf-8")
+    case("r10-revert-resets-window", [rows[0], effect_row, dict(repeated, ms=3700)], {"effect": "미관측"},
+         options=("--log", log, "--trace", effect_trace))
+    for interval, status, code in ((1900, "이상", 1), (1901, "판정 불가", 0), (1982, "판정 불가", 0),
+                                   (2000, "판정 불가", 0), (2001, "미관측", 0)):
+        case(f"r10-effect-interval-{interval}", [effect_row, dict(repeated, ms=effect_row["ms"] + interval)],
+             {"effect": status}, code=code, evidence={"effect": {"intervalMs": interval}} if interval <= 2000 else None)
+    saturated = [dict(effect_row, ms=effect_row["ms"] - 1,
+                      d=dict(effect_row["d"], effect=dict(item, key=f"Test.esp:{index:X}"))) for index in range(4096)]
+    case("r10-capacity", [*saturated, effect_row, repeated], {"effect": "판정 불가"},
+         evidence={"effect": {"seq": 4098, "previousSeq": 4097}})
+    case("r10-capacity-with-gap", [gap(effect=4096), effect_row, repeated], {"effect": "판정 불가"})
+
+    # 11. The checklist is handled separately.
+    # 12. Find ordered shots and use the nearest sneaking state of the same encounter.
+    case("r12-reverse-bow", [row(short_seq, ms=3400), row(full_seq, ms=3410)],
+         {"bowShot": "통과", "bowShot.sequence": "미관측", "bowShot.afterCancel": "판정 불가"})
+    cancel_sequence = [row(seq) for seq in range(cancel_seq - 1, canceled_shot + 1)]
+    case("r12-cancel-before-two-shots", [*cancel_sequence, row(full_seq, ms=3460), row(short_seq, ms=3470)],
+         {"bowShot.sequence": "미관측", "bowShot.afterCancel": "통과"})
+    case("r12-missing-cancel-shot", [row(full_seq), row(short_seq)], {"bowShot.sequence": "미관측"})
+    split, _ = fixture(output, "r12-bow-split", records([row(full_seq), row(short_seq)]),
+                        records(cancel_sequence, run=PARENT, at="2026-01-01T00:00:02Z"))
+    split_result = json.loads(command([*cmd, split, "--json"], quiet=True))
+    require({entry["item"]: entry for entry in split_result["results"]},
+            {"bowShot.sequence": "미관측", "bowShot.afterCancel": "통과"})
+    case("r12-bow-gap", [row(full_seq), gap(bowShot=1), row(short_seq)], {"bowShot.sequence": "판정 불가"})
+    case("r12-cancel-short-missing", [row(seq) for seq in range(cancel_seq - 1, canceled_shot)] +
+         [row(canceled_shot, d=dict(row(canceled_shot)["d"], fullDraw=True))], {"bowShot.afterCancel": "판정 불가"})
+    sneaking = row(sneaking_seq)
+    searching = row(searching_seq)
+    detected = row(detected_seq)
+    case("r12-other-actor", [sneaking, searching, dict(detected, d={"actor": other, "target": player, "state": 1})],
+         {"sneaking.detected": "미관측"})
+    for name, combat_rows in (
+        ("companion-target", [dict(entry, d=dict(entry["d"], target=other)) for entry in (searching, detected)]),
+        ("target-changed", [dict(searching, d=dict(searching["d"], target=other)), detected]),
+    ):
+        case(f"r12-{name}", [sneaking, *combat_rows], {"sneaking.detected": "미관측"})
+    case("r12-nearest-no-sneak", [sneaking, searching, detected,
+                                  dict(sneaking, ms=6010, d={"what": "sneaking", "value": False, "baseline": False})],
+         {"sneaking.detected": "미관측"})
+
+    # 13. A valid run cannot hide an unreadable, explicitly named second file.
+    for name, first_line in (("empty", b""), ("partial", b'{"k":"run"'), ("missing", None)):
+        unreadable = root / f"r13-{name}.jsonl"
+        if first_line is not None:
+            unreadable.write_bytes(first_line)
+        command([*cmd, "--run-file", run_path, unreadable, "--json"], 2, unreadable.name, quiet=True)
+
+    print("B2 report: 사건 등급·필드, 조인과 경계, 진단 입력, 다중 실행, 표·JSON과 종료 코드 확인")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("core", type=Path)
@@ -1050,6 +1612,7 @@ def main():
     gap_reason_boundaries(output / "stage12a")
     stage12a_report(output / "stage12a")
     stage12a_autotest(output / "stage12a")
+    stage12b_report(output / "stage12b")
     menu_trace_output(output / "menu-trace")
     trace_report_output(output / "trace-report")
     target = output.resolve(strict=True)
