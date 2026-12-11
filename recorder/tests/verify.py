@@ -171,10 +171,13 @@ def condition6(output):
     path.write_bytes(b'{"k":"run"')
     check(root, f"{RUN}:1", 2, "missing run")
     (root / "health.json").write_text(
-        '{"perf":{"death":{"p99us":21},"save":{"maxUs":1001}}}', encoding="ascii")
+        '{"perf":{"death":{"p99us":21},"save":{"maxUs":1001},"animDrain":{"n":120,"p99us":65}}}', encoding="ascii")
     result = check(root, expected=0, reason="death p99 21 us")
     if "save max 1001 us" not in result:
         raise ValueError(result)
+    if "warning: animDrain" in result:
+        raise ValueError(f"animDrain must be exempt from the game-thread p99 warning: {result}")
+    print("U3 store check: animDrain p99 65 us exempt, game-thread warnings retained")
     print("condition 6: empty or partial header is an unpublished run, performance excess produces warnings")
     condition6_validation(output)
 
@@ -869,6 +872,21 @@ def trace_report_output(root):
         raise ValueError(f"trace merged a frame gap or counted writeRecord twice: {report}")
     if report["metrics"]["writeRecord"]["recorder"]["maxNs"] != 200_000:
         raise ValueError(f"writeRecord metric missing: {report}")
+
+    anim = write("anim-worker", [
+        call("animDrain", 95, 150_000, tid=2), call("skill", 96, 5_000),
+        frame(100, 1), call("poll", 101, 25_000), call("animPoll", 102, 8_000, depth=1),
+        call("animDrain", 105, 150_000, tid=2), frame(116, 2),
+        call("animDrain", 130, 150_000, tid=2), call("skill", 132, 5_000), frame(148, 4),
+        call("animDrain", 149, 150_000, tid=2), status(150),
+    ])
+    report = summarize(anim)
+    drain = report["metrics"]["animDrain"]["recorder"]
+    if (drain["n"], drain["maxNs"], report["recorderPerFrame"]["maxNs"]) != (4, 150_000, 25_000):
+        raise ValueError(f"animDrain must be measured separately from the frame total: {report}")
+    if (report["skippedFrameIntervals"], report["skippedFrameCalls"], report["outsideCalls"]) != (1, 1, 1):
+        raise ValueError(f"animDrain must be excluded from skipped-frame and outside-frame calls: {report}")
+    print("U3 trace report: four animDrain calls measured separately, frame total 25 us, one game-thread call in each counter")
 
     lost = write("call-loss", [*rows, status(150, dropped=2, written=11)])
     report = summarize(lost)

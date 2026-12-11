@@ -45,12 +45,14 @@ exists. The player key is `player`.
 | `crit` | critical | `aggressor`, `weapon`, `sneakHit`. The aggressor identifies the side. |
 | `disarm` | critical | `source`, `target`. |
 | `kill` | critical | `killer`, `victim`. Use the sampled `player.state` `killMove` interval when linking a kill to a finishing move. |
-| `bowShot` | detail | Player `weapon`, `ammo`, and boolean `fullDraw`. Player `kBowDraw` marks a fully drawn bow. Player `kBowRelease` captures the draw state. A shot uses the capture when the release follows the latest draw. Otherwise it uses the current draw state. Each shot clears both states. |
+| `bowShot` | detail | Player `weapon`, `ammo`, and boolean `fullDraw`. A player `kBowDraw` or `BowDrawn` must occur after the latest `bowDrawStart` and the previous shot boundary, and before the current release or shot. A shot supplies the boundary when no release is available. |
 | `action` | detail | `actor`, `source`, numeric SKSE `type` (0 weapon swing, 1 spell cast, 2 spell fire, 3 voice cast, 4 voice fire, 5 bow draw, 6 bow release, 7 begin draw) and `slot` (0 left, 1 right, 2 voice). |
 | `spell.cast` | detail | `caster`, `spell`. |
 | `shout` | normal | `shout` from the player's shout notification. |
 | `effect` | detail | `target`, `caster`, `effect`, and `classification` (`detrimental`, `restore`, `invisibility`, `werewolf`, `vampireLord`, `etherealize`, or `buff`). `restore` covers nondetrimental value modifiers whose primary value is health, magicka, or stamina. Remaining nondetrimental effects qualify as `buff` when they have a name, are visible in the UI, use a casting type other than `ConstantEffect`, and target the player or a current teammate. A loaded `EffectIgnorePlugins` match suppresses the event before classification. Repeat applications of the same target, caster, and effect are suppressed for two seconds from the first application in the window. At 4,096 live windows, untracked combinations pass without opening a window. Each run epoch starts with an empty window set. |
 | `soul.trap` | normal | `trapper`, `target`. |
+| `anim` | detail | `id` (`"player"` or the enemy's eight-digit uppercase runtime FormID), `tag` (up to 128 bytes from the graph), and numeric `lagMs` (milliseconds from capture to submission by the background worker). `gt` uses the latest game-day sample from the main-thread poll in the same epoch. |
+| `anim.actor` | detail | `id` (eight-digit uppercase runtime FormID) and `actor` (entity object). Submitted after the first successful attachment. A tracked enemy with a pending mapping can retry every poll. A rejection postpones further mapping submissions until the next poll. The recorder accepts at most one mapping per enemy per run. Join enemy tags to this row using run and `id`. |
 | `item` | normal | `item`, signed `count`, `from`, `to`. Either end can be the player. |
 | `craft` | normal | `item`, raw type flags `f08`, `f09`, `f0a`, occupied `furniture` reference. |
 | `party` | normal | `current` and `loadedFormer` arrays, emitted when the sampled membership changes. Teammates enter the list when observed in location, combat, death, bleedout, equip or player inventory transfer events. Their form IDs remain eligible for polling within the run. |
@@ -70,9 +72,46 @@ count includes every applicable parry signal, including signals grouped into an
 earlier parry, and effects the ignore adapter suppresses.
 
 NPC parries of player attacks go unrecorded because the parry signal omits the
-attacker. Canceling a fully drawn bow without a release can carry that draw into
-the next shot. U3's `bowDrawStart` graph tag can clear the draw state when a new
-draw starts.
+attacker. Player bow tags supply draw state even when omitted from `AnimTags`.
+
+Graph tags match `[Adapters] AnimTags` and count toward the matching adapter
+row's `hits` during active capture, including matches lost to the animation
+ring or recorder limits. Load, revert and new game callbacks pause capture
+until the periodic task observes an active epoch. An epoch change discards
+buffered captures from the preceding epoch.
+
+Combat notifications identify opponents targeting the player or a teammate.
+An enemy must be alive, loaded and in combat to enter the tracked set of up to
+32. A tracked enemy keeps its slot during 3D loss and can reattach when 3D
+returns. A changed graph triggers reattachment for an enemy or the player.
+Each poll checks up to four tracked enemies in rotation. Checking all 32
+takes eight polls (two seconds at 250 ms per poll). Newly admitted enemies
+join at the end of the rotation so existing turns stay in order.
+At capacity, new candidate notifications are deferred without an actor lookup,
+and existing deferred candidates wait. When a slot opens, the poll retries
+deferred candidates in arrival order before new ones, stopping when tracking
+is full. A retry removes a candidate whose reference cannot be resolved, who
+is dead, who left combat, or who joined the player side. A candidate without
+3D can wait for it to return. The deferred list holds up to 32 candidates for
+the current epoch and evicts the oldest on overflow. The SKSE log reports the
+first time capacity holds a candidate back and can report again after a slot
+opens. The queue holds up to 256 distinct candidates between polls. A dropped
+candidate needs another combat notification to enter.
+
+With `N` queued notifications, a poll can look up enemy actors for up to four
+rotation checks, 32 existing mapping retries, 32 deferred candidates, and `N`
+new candidates. If tracking is full after rotation, candidate lookups are zero
+and the total is at most 36. If a slot is open, at most 31 tracked enemies can
+retry a mapping, so the total is at most `67 + N`, with `N` at most 256.
+A player race switch also schedules reattachment in the next SKSE main-thread
+task pass.
+
+The animation ring holds 512 captures and drains in reservation order.
+The background worker runs every 250 ms. Each drain submits at most
+`max(1, DetailPerSec / 8)` `anim` events, using integer division. Ring
+overflow contributes `anim` to a gap with `reason: "queue"`. Captures
+discarded by the drain limit contribute to `reason: "budget"`.
+The worker reports both losses before formatting and submitting samples.
 
 Send `TulliusNovelist_Event` with `numArg=1.0` and a UTF-8 JSON object of up
 to 4,096 bytes in `strArg`. The engine interns the ModEvent name and `strArg`
@@ -132,6 +171,13 @@ save can leave the co-save cutoff ahead of the last row in the run file.
 Timing values in `health.json` are process-wide microseconds. Percentiles
 use 1 µs buckets through 1024 µs, followed by doubling upper bounds. Counts
 and queue high-water mark are cumulative. `poll` times the periodic task.
+`animPoll` times the animation work inside `poll`. `anim` times the graph sink
+and `race.switch` covers the race event and the scheduled player reattachment.
+`animDrain` times the background worker's ring drain and submission.
+These metrics appear in both the measurement trace and `health.json`.
+The trace report displays `animDrain` separately and excludes it from frame
+totals and the skipped-frame and outside-frame call counts. The store
+checker exempts it from the 20 µs game-thread p99 warning.
 `save` and `writeRecord` time the recorder save callback and its SKSE write
 call. Each successful `save` row also carries `saveUs` and `writeUs` in
 microseconds. `saveUs` is sampled just before the recorder enqueues the save

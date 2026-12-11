@@ -21,7 +21,7 @@ namespace recorder
 			"quest.journal", "quest.instance", "equip", "external",
 			"damage", "hit", "crit", "disarm", "kill", "bowShot", "action", "spell.cast", "shout",
 			"effect", "soul.trap", "anim", "race.switch", "poison.apply", "activate", "lock", "lock.picked",
-			"pickpocket", "chest", "furniture", "stat", "stat.baseline"
+			"pickpocket", "chest", "furniture", "stat", "stat.baseline", "animPoll", "animDrain"
 		};
 		static_assert(names.size() == static_cast<std::size_t>(Metric::count));
 		return names[static_cast<std::size_t>(a_metric)];
@@ -297,7 +297,7 @@ namespace recorder
 		}
 	}
 
-	void Recorder::RecordGapLocked(Kind a_kind, GapReason a_reason)
+	void Recorder::RecordGapLocked(Kind a_kind, GapReason a_reason, std::uint32_t a_count)
 	{
 		if (_gap.first && _gap.reason != a_reason) {
 			const auto limit = _options.queueBytes;
@@ -307,24 +307,25 @@ namespace recorder
 				_gap.reason = GapReason::queue;
 			}
 		}
-		const auto seq = ++_run->head.point.cutoff;
+		auto& cutoff = _run->head.point.cutoff;
 		if (!_gap.first) {
-			_gap.first = seq;
+			_gap.first = cutoff + 1;
 			_gap.reason = a_reason;
 		}
-		_gap.last = seq;
-		++_gap.counts.at(static_cast<std::size_t>(a_kind));
+		cutoff += a_count;
+		_gap.last = cutoff;
+		_gap.counts.at(static_cast<std::size_t>(a_kind)) += a_count;
 	}
 
-	void Recorder::RecordGap(std::uint64_t a_epoch, Kind a_kind, GapReason a_reason)
+	void Recorder::RecordGap(std::uint64_t a_epoch, Kind a_kind, GapReason a_reason, std::uint32_t a_count)
 	{
-		if (a_kind < Kind::baseline || a_kind >= Kind::count ||
+		if (!a_count || a_kind < Kind::baseline || a_kind >= Kind::count ||
 			a_reason < GapReason::queue || a_reason > GapReason::oversize) {
 			return;
 		}
 		QueueLock lock(*this);
 		if (_run && !_loading && a_epoch == _epoch) {
-			RecordGapLocked(a_kind, a_reason);
+			RecordGapLocked(a_kind, a_reason, a_count);
 		}
 	}
 

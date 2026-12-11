@@ -81,6 +81,7 @@ add_custom_target(package_probe
 
 set(TN_RECORDER_VERSION "0.3.0")
 add_library(recorder_core STATIC
+    recorder/core/AnimState.cpp
     recorder/core/CombatRules.cpp
     recorder/core/Adapters.cpp
     recorder/core/DamageState.cpp
@@ -101,6 +102,7 @@ target_link_libraries(recorder_replay PRIVATE recorder_core)
 target_compile_options(recorder_replay PRIVATE /utf-8 /W4 /permissive-)
 
 add_executable(recorder_core_test EXCLUDE_FROM_ALL
+    recorder/tests/AnimTest.cpp
     recorder/tests/CoreTest.cpp
     recorder/tests/DamageTest.cpp
     recorder/tests/CombatTest.cpp
@@ -118,6 +120,7 @@ add_commonlibsse_plugin(TulliusNovelist
     USE_ADDRESS_LIBRARY
     SOURCES
         recorder/src/main.cpp
+        recorder/src/Anim.cpp
         recorder/src/DamageHook.cpp
         recorder/src/Events.cpp
         recorder/src/GameData.cpp

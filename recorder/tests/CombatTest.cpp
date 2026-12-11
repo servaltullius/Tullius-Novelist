@@ -42,45 +42,47 @@ namespace
 			Require(!ParseParryEditorId(missing), "U2 parry: missing or unknown editor ID must supply no details");
 		}
 
-		Require(!state.TakeFullDraw(1), "U2 bow: no draw must produce false");
+		Require(!state.TakeFullDraw(1, start), "U2 bow: no draw must produce false");
 		state.ObserveBowAction(1, ActionType::bowDraw, start + 1ms);
 		state.ObserveBowAction(1, ActionType::bowRelease, start + 2ms);
-		Require(state.TakeFullDraw(1) && !state.TakeFullDraw(1), "U2 bow: draw-release-shot must supply true to one shot");
+		Require(state.TakeFullDraw(1, start + 2100us) && !state.TakeFullDraw(1, start + 2200us),
+			"U2 bow: draw-release-shot must supply true to one shot");
 
 		state.ObserveBowAction(1, ActionType::bowDraw, start + 3ms);
-		Require(state.TakeFullDraw(1), "U2 bow: draw-shot-release must report full draw before release arrives");
+		Require(state.TakeFullDraw(1, start + 3500us), "U2 bow: draw-shot-release must report full draw before release arrives");
 		state.ObserveBowAction(1, ActionType::bowRelease, start + 4ms);
-		Require(!state.TakeFullDraw(1), "U2 bow: a late release must not carry full draw to a partial shot");
+		Require(!state.TakeFullDraw(1, start + 4500us), "U2 bow: a late release must not carry full draw to a partial shot");
 
 		state.ObserveBowAction(1, ActionType::beginDraw, start + 5ms);
 		state.ObserveBowAction(1, ActionType::bowRelease, start + 6ms);
-		Require(!state.TakeFullDraw(1), "U2 bow: partial draw-release-shot must report false");
+		Require(!state.TakeFullDraw(1, start + 6500us), "U2 bow: partial draw-release-shot must report false");
 
 		state.ObserveBowAction(1, ActionType::bowDraw, start + 7ms);
-		Require(state.TakeFullDraw(1), "U2 bow: first full shot in mixed sequence was lost");
+		Require(state.TakeFullDraw(1, start + 7500us), "U2 bow: first full shot in mixed sequence was lost");
 		state.ObserveBowAction(1, ActionType::bowRelease, start + 8ms);
 		state.ObserveBowAction(1, ActionType::bowDraw, start + 8ms);
-		Require(state.TakeFullDraw(1), "U2 bow: fresh draw must take precedence over an older release in the same tick");
+		Require(state.TakeFullDraw(1, start + 8500us), "U2 bow: fresh draw must take precedence over an older release in the same tick");
 		state.ObserveBowAction(1, ActionType::bowRelease, start + 9ms);
-		Require(!state.TakeFullDraw(1), "U2 bow: shot must clear draw and release before the next partial shot");
+		Require(!state.TakeFullDraw(1, start + 9500us), "U2 bow: shot must clear draw and release before the next partial shot");
 		state.ObserveBowAction(1, ActionType::bowDraw, start + 10ms);
 		state.ObserveBowAction(1, ActionType::bowRelease, start + 10ms);
-		Require(state.TakeFullDraw(1), "U2 bow: release in the same tick must capture the full draw");
+		Require(state.TakeFullDraw(1, start + 10500us), "U2 bow: release in the same tick must capture the full draw");
 
 		state.ObserveBowAction(1, ActionType::bowDraw, start + 11ms);
 		state.ObserveBowAction(1, ActionType::bowRelease, start + 12ms);
 		state.ObserveBowAction(1, ActionType::bowDraw, start + 13ms);
 		Require(state.ObserveParry(2, &player, start + 152ms), "U2 parry: previous epoch suppressed the new run");
-		Require(!state.TakeFullDraw(2), "U2 bow: previous epoch leaked a released draw");
+		Require(!state.TakeFullDraw(2, start + 152ms), "U2 bow: previous epoch leaked a released draw");
 		state.ObserveBowAction(1, ActionType::bowDraw, start + 153ms);
 		state.ObserveBowAction(2, ActionType::bowRelease, start + 154ms);
-		Require(!state.TakeFullDraw(2), "U2 bow: stale or previous epoch draw leaked into a current release");
+		Require(!state.TakeFullDraw(2, start + 155ms), "U2 bow: stale or previous epoch draw leaked into a current release");
 		Require(!state.ObserveParry(1, &player, start + 200ms),
 			"U2 state: late callbacks from an older epoch must be rejected");
 		state.ObserveBowAction(2, ActionType::bowDraw, start + 201ms);
 		state.ObserveBowAction(2, ActionType::bowRelease, start + 202ms);
 		state.ObserveBowAction(1, ActionType::bowRelease, start + 203ms);
-		Require(!state.TakeFullDraw(1) && state.TakeFullDraw(2), "U2 bow: a stale release or shot changed the current draw");
+		Require(!state.TakeFullDraw(1, start + 204ms) && state.TakeFullDraw(2, start + 205ms),
+			"U2 bow: a stale release or shot changed the current draw");
 		std::cout << "U2 bow fullDraw: draw-release-shot true, draw-shot-release true, partial false, "
 			"mixed shots and same-tick order OK, stale epochs rejected\n";
 	}

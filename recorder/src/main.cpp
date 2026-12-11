@@ -1,3 +1,4 @@
+#include "Anim.h"
 #include "DamageHook.h"
 #include "GameData.h"
 #include "Text.h"
@@ -25,6 +26,7 @@ namespace recorder::plugin
 		std::atomic_bool g_dataLoaded{};
 		std::atomic_bool g_pending{};
 		std::atomic_uint32_t g_callbackErrors{};
+		std::atomic_uint32_t g_enemyLimits{};
 		std::atomic_uint32_t g_writeFailures{};
 		std::atomic<double> g_lastWriteFailureUs{};
 		const std::string* g_notice{};
@@ -141,7 +143,9 @@ namespace recorder::plugin
 					Timing timing(*recorder, Metric::poll);
 					ExpireEntityCachePeriodically();
 					const auto observed = recorder->Observe();
-					if (auto* player = RE::PlayerCharacter::GetSingleton(); player && player->Is3DLoaded()) {
+					auto current = observed;
+					auto* player = RE::PlayerCharacter::GetSingleton();
+					if (player && player->Is3DLoaded()) {
 						const auto menus = ObserveMenus();
 						if (!menus.loading && recorder->TakeNotice()) {
 							Notify();
@@ -153,10 +157,14 @@ namespace recorder::plugin
 								damage::InstallOnce(recorder->Hooks(), g_startupLog, Log);
 							}
 						}
-						const auto current = recorder->Observe();
+						current = recorder->Observe();
 						if (current.active && current.epoch == observed.epoch + static_cast<unsigned>(started)) {
 							Poll(*recorder, *player, current);
 						}
+					}
+					{
+						Timing animationTiming(*recorder, Metric::animPoll);
+						animation::Poll(*recorder, player, current);
 					}
 				}
 			} catch (...) {
@@ -171,6 +179,9 @@ namespace recorder::plugin
 				std::uint32_t lastError = 0;
 				while (!a_stop.stop_requested()) {
 					std::this_thread::sleep_for(250ms);
+					if (a_stop.stop_requested()) {
+						break;
+					}
 					if (const auto error = a_recorder->LastError(); error && error != lastError) {
 						lastError = error;
 						Log(a_log, std::format("Store stopped (error {})", error));
@@ -178,9 +189,21 @@ namespace recorder::plugin
 					if (const auto errors = g_callbackErrors.exchange(0)) {
 						Log(a_log, std::format("Recorder callback errors: {}", errors));
 					}
+					if (const auto limits = g_enemyLimits.exchange(0)) {
+						Log(a_log, std::format("Animation enemy graph limit reached (max={}, occurrences={})",
+							anim::Enemies::capacity, limits));
+					}
 					if (const auto failures = g_writeFailures.exchange(0)) {
 						Log(a_log, std::format("Co-save WriteRecord failures: {} (last callback {:.3f} us)",
 							failures, g_lastWriteFailureUs.load()));
+					}
+					try {
+						const auto observed = a_recorder->Observe();
+						if (observed.active) {
+							animation::Drain(*a_recorder, observed.epoch);
+						}
+					} catch (...) {
+						CallbackError();
 					}
 					if (g_dataLoaded.load() && !g_pending.exchange(true)) {
 						if (auto* tasks = SKSE::GetTaskInterface()) {
@@ -268,6 +291,13 @@ namespace recorder::plugin
 			}
 		}
 
+		template <class Change>
+		void Transition(Recorder& a_recorder, Change a_change)
+		{
+			const auto capturePaused = animation::PauseCapture();
+			damage::State().Transition(a_recorder, a_change);
+		}
+
 		void OnRevert(SKSE::SerializationInterface*) noexcept
 		{
 #if TN_MENU_TRACE
@@ -275,7 +305,7 @@ namespace recorder::plugin
 #endif
 			try {
 				if (auto* recorder = ActiveRecorder()) {
-					damage::State().Transition(*recorder, [&] { recorder->Revert(); });
+					Transition(*recorder, [&] { recorder->Revert(); });
 				}
 			} catch (...) {
 				CallbackError();
@@ -302,18 +332,18 @@ namespace recorder::plugin
 					}
 					break;
 				case Message::kPreLoadGame:
-					damage::State().Transition(*recorder, [&] { recorder->PreLoad(); });
+					Transition(*recorder, [&] { recorder->PreLoad(); });
 					break;
 				case Message::kPostLoadGame: {
 					const bool ok = a_message->data != nullptr;
-					damage::State().Transition(*recorder, [&] { recorder->PostLoad(ok); });
+					Transition(*recorder, [&] { recorder->PostLoad(ok); });
 					if (ok) {
 						damage::InstallOnce(recorder->Hooks(), g_startupLog, Log);
 					}
 					break;
 				}
 				case Message::kNewGame:
-					damage::State().Transition(*recorder, [&] { recorder->NewGame(); });
+					Transition(*recorder, [&] { recorder->NewGame(); });
 					damage::InstallOnce(recorder->Hooks(), g_startupLog, Log);
 					break;
 				case Message::kSaveGame: {
@@ -339,6 +369,11 @@ namespace recorder::plugin
 	void CallbackError() noexcept
 	{
 		g_callbackErrors.fetch_add(1, std::memory_order_relaxed);
+	}
+
+	void animation::NoteEnemyLimit() noexcept
+	{
+		g_enemyLimits.fetch_add(1, std::memory_order_relaxed);
 	}
 }
 
@@ -391,6 +426,7 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 #endif
 		g_adapterNames = std::move(settings.adapters);
 		g_startupLog = log;
+		// Until registration succeeds, the jthread stops and joins before the local recorder is destroyed.
 		auto worker = std::jthread(Worker, recorder.get(), std::move(log));
 		g_notice = notice.get();
 		g_recorder.store(recorder.get());
@@ -403,7 +439,8 @@ SKSEPluginLoad(const SKSE::LoadInterface* a_skse)
 		serialization->SetSaveCallback(OnSave);
 		serialization->SetLoadCallback(OnLoad);
 		serialization->SetRevertCallback(OnRevert);
-		// SKSE does not provide a shutdown callback. Keep the worker's data alive through process exit.
+		// SKSE does not provide a shutdown callback. The recorder and animation ring
+		// have process lifetime, like the sinks and the detached worker that use them.
 		notice.release();
 		recorder.release();
 		worker.detach();

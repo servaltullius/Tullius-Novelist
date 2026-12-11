@@ -42,7 +42,7 @@ namespace recorder
 		poll, save, writeRecord, fastTravel, questJournal, questInstance, equip, external,
 		damage, hit, crit, disarm, kill, bowShot, action, spellCast, shout, effect, soulTrap, anim,
 		raceSwitch, poisonApply, activate, lock, lockPicked, pickpocket, chest, furniture, stat,
-		statBaseline, count
+		statBaseline, animPoll, animDrain, count
 	};
 	std::string_view MetricName(Metric a_metric) noexcept;
 
@@ -158,9 +158,10 @@ namespace recorder
 		Observation Observe() const;
 		std::optional<std::uint64_t> RecordEvent(std::uint64_t a_epoch, Event a_event,
 			BaselinePhase a_baselinePhase = BaselinePhase::initial);
-		void RecordGap(std::uint64_t a_epoch, Kind a_kind, GapReason a_reason);
+		void RecordGap(std::uint64_t a_epoch, Kind a_kind, GapReason a_reason, std::uint32_t a_count = 1);
 		Diagnostics& Counts() noexcept { return _diagnostics; }
 		const HookSettings& Hooks() const noexcept { return _options.hooks; }
+		std::size_t DetailPerSec() const noexcept { return _options.detailPerSec; }
 		void PublishAdapters(std::unique_ptr<const AdapterTable> a_adapters) noexcept;
 		const AdapterTable* Adapters() const noexcept { return _adapters.load(std::memory_order_acquire); }
 
@@ -281,7 +282,7 @@ namespace recorder
 		void EndLocked(Reason a_reason);
 		void EnqueueLocked(Entry a_entry, std::size_t a_extraBytes = 0);
 		void FlushGapLocked();
-		void RecordGapLocked(Kind a_kind, GapReason a_reason);
+		void RecordGapLocked(Kind a_kind, GapReason a_reason, std::uint32_t a_count = 1);
 		std::optional<PendingSave> CaptureSave();
 		void CompleteSave(PendingSave a_save, Clock::time_point a_started, double a_writeUs);
 		void Write(const Entry& a_entry);
