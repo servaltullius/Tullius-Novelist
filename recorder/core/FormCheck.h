@@ -34,4 +34,12 @@ namespace recorder
 		const auto* form = a_liveForm(a_raw);
 		return form && form->Is(T::FORMTYPE) ? form->template As<T>() : nullptr;
 	}
+
+	// Let the form report whether it is a reference after confirming its registry address.
+	template <class Lookup>
+	auto CheckedReferenceForm(const void* a_raw, Lookup a_liveForm)
+	{
+		const auto* form = a_liveForm(a_raw);
+		return form ? form->AsReference() : nullptr;
+	}
 }

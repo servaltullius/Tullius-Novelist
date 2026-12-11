@@ -264,6 +264,7 @@ namespace recorder
 		}
 		EnqueueLocked(run);
 		_run = run;
+		_diagnostics.statBaseline.store(StatBaselineStatus::pending, std::memory_order_relaxed);
 		_detailAccepted.clear();
 		++_epoch;
 		_saveName.reset();
@@ -326,6 +327,14 @@ namespace recorder
 		QueueLock lock(*this);
 		if (_run && !_loading && a_epoch == _epoch) {
 			RecordGapLocked(a_kind, a_reason, a_count);
+		}
+	}
+
+	void Recorder::SetStatBaselineStatus(Id a_run, StatBaselineStatus a_status)
+	{
+		std::lock_guard lock(_mutex);
+		if (_run && _run->head.point.run == a_run) {
+			_diagnostics.statBaseline.store(a_status, std::memory_order_relaxed);
 		}
 	}
 
@@ -483,10 +492,12 @@ namespace recorder
 		const auto statBaseline = _diagnostics.statBaseline.load(std::memory_order_relaxed);
 		auto diagnostics = std::format(
 			R"("journalMismatch":{},"journalDropped":{},"journalEmpty":{},"questTextMissing":{},)"
-			R"("externalRejected":{{"oversize":{},"badJson":{},"badVersion":{},"badSchema":{}}},"statBaseline":"{}")",
+			R"("externalRejected":{{"oversize":{},"badJson":{},"badVersion":{},"badSchema":{}}},)"
+			R"("barterMerchantMissing":{},"statBaseline":"{}")",
 			_diagnostics.journalMismatch.load(), _diagnostics.journalDropped.load(),
 			_diagnostics.journalEmpty.load(), _diagnostics.questTextMissing.load(),
 			rejected[0].load(), rejected[1].load(), rejected[2].load(), rejected[3].load(),
+			_diagnostics.barterMerchantMissing.load(std::memory_order_relaxed),
 			statBaselineNames[static_cast<std::size_t>(statBaseline)]);
 		if (const auto* adapters = Adapters()) {
 			diagnostics += R"(,"adapters":)";

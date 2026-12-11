@@ -53,14 +53,26 @@ exists. The player key is `player`.
 | `soul.trap` | normal | `trapper`, `target`. |
 | `anim` | detail | `id` (`"player"` or the enemy's eight-digit uppercase runtime FormID), `tag` (up to 128 bytes from the graph), and numeric `lagMs` (milliseconds from capture to submission by the background worker). `gt` uses the latest game-day sample from the main-thread poll in the same epoch. |
 | `anim.actor` | detail | `id` (eight-digit uppercase runtime FormID) and `actor` (entity object). Submitted after the first successful attachment. A tracked enemy with a pending mapping can retry every poll. A rejection postpones further mapping submissions until the next poll. The recorder accepts at most one mapping per enemy per run. Join enemy tags to this row using run and `id`. |
-| `item` | normal | `item`, signed `count`, `from`, `to`. Either end can be the player. |
+| `item` | normal | `item`, signed `count`, `from`, `to`. Either end can be the player. A match between the item's originating plugin and a loaded `ItemNoisePlugins` row adds `noise: true` and increments that row's `hits`. |
+| `consume` | normal | `actor` (player or a loaded teammate), `item`, `kind` (`potion`, `food`, or `poison`), `hpPct`, `mpPct`, and `spPct`. The ratios use the current value divided by `GetActorValueMax` at the equip notification. An invalid ratio is null. |
+| `poison.apply` | normal | Empty object. The player's `PoisonedWeapon::Event` carries no fields. The recorder emits for each notification it receives. |
+| `equip.combat` | detail | Player `actor`, `item` (weapon, shield, or arrow), and boolean `equipped`. The player must be in combat at the equip or unequip notification. Skyrim's automatic unarmed weapon (`Skyrim.esm:1F4`) is excluded. |
+| `barter.merchant` | normal | `merchant`, from the first reference that passes validation among the BarterMenu target, dialogue speaker, and last dialogue speaker. Only the menu opening can emit this row. If no candidate passes on an active barter opening, `health.json`'s `barterMerchantMissing` increases. |
+| `activate` | detail | `target` reference and boolean `sneaking` for a player activation. |
+| `lock` | normal | `target` reference, boolean `locked` after the change, and engine lock `level` when locked. The player and target must be in the same interior cell or in exterior cells of the same worldspace, within 1024 units inclusive. |
+| `lock.picked` | normal | Empty object from `LocksPicked::Event`. |
+| `pickpocket` | normal | Signed `numItems` from `ItemsPickpocketed::Event`. |
+| `chest` | detail | Empty object from `ChestsLooted::Event`. |
+| `furniture` | detail | `furniture` reference, boolean `entering`, and optional numeric `benchType` for a workbench. Types are 1 create object, 2 weapon smithing, 3 enchanting, 4 enchanting experiment, 5 alchemy, 6 alchemy experiment, and 7 armor smithing. |
+| `stat` | normal | `stat` name and signed `value` from `TESTrackedStatsEvent`. |
+| `stat.baseline` | normal | `stats` object mapping engine stat names to signed values. On 1.5.97, 1.6.1170 and 1.7.104, the main-thread poll reads the initialized stat table and queues one row per run after `baseline`. It skips null and unreadable names. `health.json` reports `pending` while waiting, `recorded` after queue acceptance, `unsupportedRuntime` for other runtimes, or `failed` if a table or queue submission stays unavailable after five seconds of retries following the first attempt. |
 | `craft` | normal | `item`, raw type flags `f08`, `f09`, `f0a`, occupied `furniture` reference. |
-| `party` | normal | `current` and `loadedFormer` arrays, emitted when the sampled membership changes. Teammates enter the list when observed in location, combat, death, bleedout, equip or player inventory transfer events. Their form IDs remain eligible for polling within the run. |
+| `party` | normal | `current` and `loadedFormer` arrays, emitted when the sampled membership changes. Teammates enter the list when observed in location, combat, death, bleedout or player inventory transfer events. Their form IDs remain eligible for polling within the run. Equipment events use the resulting loaded teammate snapshot. |
 | `rest` | normal | `mode` (`sleep` or `wait`), `interrupted`. The `Sleep/Wait Menu` opening supplies the start observation. |
 | `menu` | low | Engine menu `name`, `opening`. Covers map, loading, dialogue, barter, container, crafting, lockpicking, sleep/wait, console and gift menus. |
 | `world.time` | normal | `year`, `month` (zero-based), `day`, `hour`, `timescale`, `baseline`, and `deltaHours` after the first sample. Emitted at whole-hour changes and clock jumps. |
 | `weather` | normal | `weather` and optional `previous` form keys, `editorId`, comma-separated `kinds`, `skyMode`, and `baseline`. The first sample and changes in the weather form are recorded. `skyMode` is the mode when the weather row was recorded. `weather` is null when the current form is missing. `previous` is null when the prior sample had no weather form. |
-| `equip.snapshot` | normal | `actor`, `rightHand`, `leftHand`, `power`, `worn`, and `baseline`. A worn item has `key`, `name`, `type`, and may include `shown`, `health`, `slots`, `hand`, and `playable`. `worn` combines instances of the same base form into one item. It uses the first display name found for `shown` and the last health value found for `health`. Gear is sampled for the player and observed loaded teammates, then again after an equip burst settles for 1.5 seconds, with a 5-second cap on the scheduled time. An unavailable teammate is rescheduled when it becomes available again within the run. Book events are filtered out. |
+| `equip.snapshot` | normal | `actor`, `rightHand`, `leftHand`, `power`, `worn`, and `baseline`. A worn item has `key`, `name`, `type`, and may include `shown`, `health`, `slots`, `hand`, and `playable`. `worn` combines instances of the same base form into one item. It uses the first display name found for `shown` and the last health value found for `health`. Gear is sampled for the player and observed loaded teammates, then again after an equip burst settles for 1.5 seconds, with a 5-second cap on the scheduled time. An unavailable teammate is rescheduled when it becomes available again within the run. Books and alchemy items do not schedule a snapshot. |
 | `player.state` | low or normal | `what`, boolean `value`, and `baseline`. Sampled every 500 ms and written initially and on change. `killMove` and `godMode` are normal. `sneaking`, `mounted`, and `swimming` are low. |
 | `external` | critical | The validated UTF-8 JSON object from the SKSE ModEvent below. |
 
@@ -201,10 +213,10 @@ separate writer notification after the unlock. It is zero when the producer
 skips the notification. A menu trace's `woke` flag marks a notification
 after an append to a previously empty queue.
 
-The process-wide `statBaseline` field in `health.json` starts at `pending`.
-When the statistics baseline is implemented, `recorded` indicates that it was
-recorded, `unsupportedRuntime` that the lookup was skipped for the current
-runtime, and `failed` that the attempt failed.
+The `statBaseline` field in `health.json` starts at `pending` for each new run,
+including publications before the first poll. `recorded` indicates queue acceptance,
+`unsupportedRuntime` indicates that the lookup was skipped for the current runtime,
+and `failed` indicates that retries expired.
 
 An outer `ref` points to an earlier event's `seq` in the same run. The
 `quest.journal` and `quest.instance` rows require this reference.

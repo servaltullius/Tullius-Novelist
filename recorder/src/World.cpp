@@ -1,6 +1,8 @@
 #include "World.h"
 #include "DamageHook.h"
 #include "GameData.h"
+#include "LifeRules.h"
+#include "Text.h"
 
 #include <algorithm>
 #include <cmath>
@@ -36,6 +38,45 @@ namespace recorder::plugin
 
 		auto& g_scene = *new Scene{};
 		auto& g_equip = *new EquipSchedule;
+		life::StatBaselineRetry g_statBaseline;
+
+		bool RecordStatBaseline(Recorder& a_recorder, const Observation& a_observed)
+		{
+			Timing time(a_recorder, Metric::statBaseline);
+			// P1 and the runtime follow-up verified these globals and the 0x20-byte stride.
+			// The caller gates these relocations by exact runtime and runs on the game thread.
+			static const REL::Relocation<const std::uint8_t*> initialized{ RELOCATION_ID(514502, 400661) };
+			const auto ready = *initialized;
+			if (!ready) {
+				return false;
+			}
+			static const REL::Relocation<const std::uint32_t*> count{ RELOCATION_ID(514505, 400664) };
+			const auto size = *count;
+			if (!life::StatTableReady(ready, size)) {
+				return false;
+			}
+			static const REL::Relocation<const life::StatEntryBytes* const*> table{ RELOCATION_ID(514503, 400662) };
+			const auto* entries = *table;
+			if (!entries) {
+				return false;
+			}
+			std::vector<life::StatEntryBytes> snapshot(size);
+			if (!probe::text::CopyExact(entries, snapshot.data(), snapshot.size() * sizeof(snapshot.front()))) {
+				return false;
+			}
+			Object stats;
+			for (const auto& bytes : snapshot) {
+				if (const auto entry = life::DecodeStatEntry(bytes)) {
+					const auto name = CopyText(reinterpret_cast<const char*>(entry->nameAddress));
+					if (!name.empty()) {
+						stats.Number(name, entry->value);
+					}
+				}
+			}
+			auto body = Object{}.Raw("stats", stats.Finish()).Finish();
+			return a_recorder.RecordEvent(a_observed.epoch, { Kind::statBaseline, Class::normal, GameDays(),
+				std::move(body) }).has_value();
+		}
 
 		void SampleTime(Recorder& a_recorder, const Observation& a_observed)
 		{
@@ -289,6 +330,17 @@ namespace recorder::plugin
 	void NoteEquipChange(const Observation& a_observed, RE::FormID a_actor)
 	{
 		g_equip.Changed(a_observed, a_actor, Clock::now());
+	}
+
+	void PollStatBaseline(Recorder& a_recorder, const Observation& a_observed)
+	{
+		static const bool supported = [] {
+			const auto version = REL::Module::get().version();
+			return life::SupportsStatBaseline({ version[0], version[1], version[2], version[3] });
+		}();
+		const auto status = g_statBaseline.Poll(a_observed, supported, Clock::now(),
+			[&] { return RecordStatBaseline(a_recorder, a_observed); });
+		a_recorder.SetStatBaselineStatus(a_observed.run, status);
 	}
 
 	void PollScene(Recorder& a_recorder, RE::PlayerCharacter& a_player, const Observation& a_observed,

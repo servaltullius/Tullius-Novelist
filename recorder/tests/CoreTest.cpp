@@ -29,6 +29,7 @@ using namespace std::chrono_literals;
 void TestDamage(const std::filesystem::path& a_root);
 void TestCombat();
 void TestAnim();
+void TestLife();
 
 namespace recorder
 {
@@ -494,15 +495,36 @@ namespace
 			const auto store = a_root / std::format("stat-baseline-{}", name);
 			{
 				Recorder recorder({ .root = store, .runtime = "test" });
+				recorder.NewGame();
 				if (state != StatBaselineStatus::pending) {
 					recorder.Counts().statBaseline.store(state);
 				}
-				recorder.NewGame();
 			}
 			Require(Contains(ReadHealth(store), std::format(R"("statBaseline":"{}")", name)),
 				"stat baseline status missing or wrong in health.json");
 		}
 		std::cout << "statBaseline health.json: pending by default, recorded, unsupportedRuntime, failed\n";
+	}
+
+	void StatBaselineNewRun(const std::filesystem::path& a_store)
+	{
+		Recorder recorder({ .root = a_store, .runtime = "test" });
+		recorder.NewGame();
+		const auto previous = recorder.Observe().run;
+		recorder.SetStatBaselineStatus(previous, StatBaselineStatus::recorded);
+		Require(Save(recorder).has_value(), "U4 stat: could not save the first run");
+		WaitForEmptyQueue(recorder, Clock::now() + 5s, "stat baseline first publication");
+		Require(Contains(ReadHealth(a_store), R"("statBaseline":"recorded")"),
+			"U4 stat: the first run must publish recorded");
+
+		recorder.NewGame();
+		recorder.SetStatBaselineStatus(previous, StatBaselineStatus::failed);
+		const auto next = Save(recorder);
+		Require(next && next->point.run != previous, "U4 stat: could not save the new run");
+		WaitForEmptyQueue(recorder, Clock::now() + 5s, "stat baseline new-run publication");
+		Require(Contains(ReadHealth(a_store), R"("statBaseline":"pending")"),
+			"U4 stat: the new run must publish pending before its first poll");
+		std::cout << "U4 stat baseline: save publishes pending before the new run's first poll, old run updates ignored\n";
 	}
 
 	void KindAndMetricNames()
@@ -2235,11 +2257,13 @@ int wmain(int argc, wchar_t* argv[])
 		NumberMatchesFormat();
 		AdapterDiagnostics(root);
 		StatBaselineDiagnostics(root);
+		StatBaselineNewRun(root / "stat-baseline-new-run");
 		KindAndMetricNames();
 		Condition1State(root / "state");
 		TestDamage(root / "damage-lifecycle");
 		TestCombat();
 		TestAnim();
+		TestLife();
 		AnimationCaptureLifecycle(root / "anim-lifecycle");
 		AnimationMappingRetry(root / "anim-mapping");
 		AnimationDrainBudget(root / "anim-budget");
