@@ -174,6 +174,7 @@
 - **적 개체 조인 매핑(`t:"anim.actor"`)**: 정적 NPC의 개체 키(`ref=<플러그인>:<localFormID>;base=...`)에는 런타임 32비트 FormID가 없으므로, 폴링에서 적 그래프를 실행당 최초 부착할 때 `t:"anim.actor"`, `c:"detail"`, `d:{"id":"{:08X}","actor":<Entity JSON>}` 매핑 줄을 1회 기록한다. 애니메이션 스레드 자체는 무잠금으로 `actorFormId`(플레이어는 `"player"`)와 태그만 복사해 안전성을 지킨다.
 - **태그 필터(INI `[Adapters] AnimTags`)**: 완전 일치와 접두사 일치(`prefix*`, 단일 후행 `*`)를 지원한다. 기본 목록은 [activity-catalog.md](activity-catalog.md) 17.1 실측 태그다: `TKDR_DodgeStart`, `TKDR_IframeEnd`, `TKDR_DodgeEnd`, `TkDodgeStop`, `MSL_SmallStaggerInitiateOpen`, `MSL_MediumStaggerInitiateOpen`, `MSL_LargeStaggerInitiateOpen`, `MSL_LargestStaggerInitiateOpen`, `MSL_SmallStaggerTriggerOpen`, `MSL_MediumStaggerTriggerOpen`, `MSL_LargeStaggerTriggerOpen`, `MSL_LargestStaggerTriggerOpen`, `MSL_RecovWinOpen`, `MSL_RecovWinClose`, `staggerStop`, `blockStartOut`, `blockStop`, `SBF_BlockStart`, `SBF_BlockStop`, `Maxsu_BlockHitWinOpen`, `MCO_AttackInitiate`, `SBF_NormalAttackStart`, `SBF_PowerAttackStart`, `SBF_BowAttackStart`, `SBF_BashStart`, `SBF_BashStop`, `weaponSwing`, `preHitFrame`, `HitFrame`, `bowDrawStart`, `BowDrawn`, `BowRelease`, `arrowRelease`, `SkyParkour_Start`, `SkyParkour_Stop`.
 - 플레이어 `BowDrawn` 태그는 `bowShot`의 `fullDraw` 플래그 보조 상태로도 쓴다.
+- 구현(12-11, 실행 계획 U3): 그래프 콜백은 잠금 없이 링에 복사만 하고, 태그 줄 제출은 플러그인 백그라운드 스레드(250ms)가 한다. 폴링은 부착 관리와 `anim.actor` 매핑만 하며, 추적 적은 폴링당 4명씩 순환 확인하고 만석 때 온 후보는 보류했다가 자리가 나면 받는다. 게임 스레드의 폴링 비용을 줄이려고 probe의 "주 스레드에서 비움" 구조를 바꿨다.
 
 ### 3.4 생존·거래·범죄·생활 문맥
 
