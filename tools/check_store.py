@@ -310,7 +310,7 @@ def warn_performance(root):
         for name, metrics in perf.items():
             if name == "save" and metrics["maxUs"] > 1000:
                 print(f"warning: save max {metrics['maxUs']} us > 1000 us", file=sys.stderr)
-            elif name not in {"save", "writeRecord", "poll", "quest.journal", "quest.instance",
+            elif name not in {"save", "writeRecord", "animDrain", "poll", "quest.journal", "quest.instance",
                               "stat.baseline"} and metrics["p99us"] > 20:
                 print(f"warning: {name} p99 {metrics['p99us']} us > 20 us", file=sys.stderr)
     except FileNotFoundError:

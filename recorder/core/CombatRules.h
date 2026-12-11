@@ -8,6 +8,11 @@
 #include <tuple>
 #include <utility>
 
+namespace recorder::anim
+{
+	struct BowTimes;
+}
+
 namespace recorder::combat
 {
 	struct Participants
@@ -128,7 +133,7 @@ namespace recorder::combat
 		return { .classification = ClassifyEffect(a_readTraits()) };
 	}
 
-	// The sinks serialize access. Timestamps are taken in that same order.
+	// The sinks serialize access. Bow graph tags carry their capture time.
 	class State
 	{
 	public:
@@ -136,24 +141,31 @@ namespace recorder::combat
 
 		bool ObserveParry(std::uint64_t a_epoch, const void* a_target, Clock::time_point a_now);
 		void ObserveBowAction(std::uint64_t a_epoch, ActionType a_type, Clock::time_point a_now) noexcept;
-		bool TakeFullDraw(std::uint64_t a_epoch) noexcept;
+		void ObserveBowTags(std::uint64_t a_epoch, const anim::BowTimes& a_tags) noexcept;
+		bool TakeFullDraw(std::uint64_t a_epoch, Clock::time_point a_at) noexcept;
 		bool ObserveEffect(std::uint64_t a_epoch, const void* a_target, const void* a_caster,
 			std::uint32_t a_effect, Clock::time_point a_now);
 
 	private:
 		using EffectKey = std::tuple<std::uintptr_t, std::uintptr_t, std::uint32_t>;
 
-		struct BowRelease
+		struct BowStamp
 		{
 			Clock::time_point at;
-			bool fullDraw;
+			std::uint64_t order;
+			auto operator<=>(const BowStamp&) const = default;
 		};
 
 		bool UseEpoch(std::uint64_t a_epoch) noexcept;
 
 		std::uint64_t _epoch{};
-		std::optional<Clock::time_point> _lastDraw;
-		std::optional<BowRelease> _lastRelease;
+		std::optional<Clock::time_point> _lastStart;
+		std::optional<Clock::time_point> _graphDraw;
+		std::optional<BowStamp> _actionDraw;
+		std::optional<BowStamp> _release;
+		std::optional<BowStamp> _spentThrough;
+		std::uint64_t _bowOrder{};
+		bool _awaitingRelease{};
 		std::vector<std::pair<const void*, Clock::time_point>> _parries;
 		std::set<EffectKey> _effectKeys;
 		std::deque<std::pair<EffectKey, Clock::time_point>> _effectWindows;

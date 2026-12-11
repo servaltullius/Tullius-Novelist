@@ -1,4 +1,5 @@
 #include "CombatRules.h"
+#include "AnimState.h"
 
 #include <algorithm>
 
@@ -82,8 +83,13 @@ namespace recorder::combat
 		}
 		if (a_epoch != _epoch) {
 			_epoch = a_epoch;
-			_lastDraw.reset();
-			_lastRelease.reset();
+			_lastStart.reset();
+			_graphDraw.reset();
+			_actionDraw.reset();
+			_release.reset();
+			_spentThrough.reset();
+			_bowOrder = 0;
+			_awaitingRelease = false;
 			_parries.clear();
 			_effectKeys.clear();
 			_effectWindows.clear();
@@ -107,37 +113,66 @@ namespace recorder::combat
 		return true;
 	}
 
-	void State::ObserveBowAction(std::uint64_t a_epoch, ActionType a_type, Clock::time_point a_now) noexcept
+	void State::ObserveBowAction(std::uint64_t a_epoch, ActionType a_type, Clock::time_point a_at) noexcept
 	{
 		if (!UseEpoch(a_epoch)) {
 			return;
 		}
-		// Preserve callback order even when two actions share a clock tick.
-		if (_lastDraw) {
-			a_now = std::max(a_now, *_lastDraw + Clock::duration{ 1 });
-		}
-		if (_lastRelease) {
-			a_now = std::max(a_now, _lastRelease->at + Clock::duration{ 1 });
-		}
+		// Only serialized callbacks can break a tie. Graph tags always use
+		// their unmodified capture time, including comparisons against actions.
+		const std::optional<BowStamp> stamp{ BowStamp{ a_at, ++_bowOrder } };
 		if (a_type == ActionType::bowDraw) {
-			_lastDraw = a_now;
+			_actionDraw = std::max(_actionDraw, stamp);
 		} else if (a_type == ActionType::bowRelease) {
-			const bool fullDraw = _lastDraw && (!_lastRelease || *_lastDraw > _lastRelease->at);
-			_lastRelease = BowRelease{ a_now, fullDraw };
+			if (stamp <= _spentThrough) {
+				_awaitingRelease = false;
+				return;
+			}
+			if (_release) {
+				_spentThrough = std::max(_spentThrough, std::min(_release, stamp));
+				_awaitingRelease = false;
+			}
+			_release = std::max(_release, stamp);
 		}
 	}
 
-	bool State::TakeFullDraw(std::uint64_t a_epoch) noexcept
+	void State::ObserveBowTags(std::uint64_t a_epoch, const anim::BowTimes& a_tags) noexcept
+	{
+		if (!UseEpoch(a_epoch)) {
+			return;
+		}
+		_lastStart = std::max(_lastStart, a_tags.start);
+		_graphDraw = std::max(_graphDraw, a_tags.drawn);
+	}
+
+	bool State::TakeFullDraw(std::uint64_t a_epoch, Clock::time_point a_at) noexcept
 	{
 		if (!UseEpoch(a_epoch)) {
 			return false;
 		}
-		const auto draw = std::exchange(_lastDraw, std::nullopt);
-		const auto release = std::exchange(_lastRelease, std::nullopt);
-		if (release && (!draw || release->at > *draw)) {
-			return release->fullDraw;
+		const BowStamp shot{ a_at, ++_bowOrder };
+		if (_spentThrough && shot <= *_spentThrough) {
+			return false;
 		}
-		return draw.has_value();
+		auto release = _release && *_release < shot ? std::exchange(_release, std::nullopt) : std::nullopt;
+		if (_awaitingRelease && release) {
+			// A release after the previous shot belongs to that shot if a new
+			// pull followed it. A lone late graph completion is not a new pull.
+			const bool startedAfterRelease = _lastStart && *_lastStart > release->at;
+			const bool actionAfterRelease = _actionDraw > release && *_actionDraw < shot;
+			const bool startedBeforeRelease = _lastStart && *_lastStart > _spentThrough->at && *_lastStart <= release->at;
+			if (startedAfterRelease || (actionAfterRelease && !startedBeforeRelease)) {
+				_spentThrough = std::exchange(release, std::nullopt);
+			}
+		}
+		const auto close = release.value_or(shot);
+		const bool fullAction = _actionDraw > _spentThrough && *_actionDraw < close &&
+			(!_lastStart || _actionDraw->at > *_lastStart);
+		const bool fullGraph = _graphDraw > _lastStart && *_graphDraw < close.at &&
+			(!_spentThrough || *_graphDraw > _spentThrough->at);
+		_spentThrough = close;
+		_awaitingRelease = !release;
+		return fullAction || fullGraph;
 	}
 
 	bool State::ObserveEffect(std::uint64_t a_epoch, const void* a_target, const void* a_caster,

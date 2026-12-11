@@ -1,3 +1,4 @@
+#include "Anim.h"
 #include "CombatRules.h"
 #include "DamageHook.h"
 #include "External.h"
@@ -554,6 +555,7 @@ namespace recorder::plugin
 
 		void BowShot(Recorder& a_recorder, const RE::TESPlayerBowShotEvent& e)
 		{
+			const auto captured = Clock::now();
 			const auto observed = a_recorder.Observe();
 			if (!observed.active) {
 				return;
@@ -561,7 +563,8 @@ namespace recorder::plugin
 			bool fullDraw;
 			{
 				std::lock_guard lock(g_combatMutex);
-				fullDraw = g_combat.TakeFullDraw(observed.epoch);
+				g_combat.ObserveBowTags(observed.epoch, animation::BowSignals(observed.epoch));
+				fullDraw = g_combat.TakeFullDraw(observed.epoch, captured);
 			}
 			Object body;
 			body.FormId("weapon", e.weapon, e.weapon ? RE::TESForm::LookupByID<RE::TESObjectWEAP>(e.weapon) : nullptr)
@@ -583,6 +586,8 @@ namespace recorder::plugin
 			static_assert(static_cast<ActionType>(GameAction::kBowRelease) == ActionType::bowRelease);
 			static_assert(static_cast<ActionType>(GameAction::kBeginDraw) == ActionType::beginDraw);
 			const auto type = static_cast<ActionType>(e.type.get());
+			const bool bowSignal = type == ActionType::bowDraw || type == ActionType::bowRelease;
+			const auto captured = bowSignal ? Clock::now() : Clock::time_point{};
 			if (!combat::RecordsAction(type)) {
 				return;
 			}
@@ -595,9 +600,9 @@ namespace recorder::plugin
 				return;
 			}
 			if (const auto forms = combat::CheckParticipants(people, Checked<RE::Actor>, CombatTeammate)) {
-				if (e.actor == people.player && (type == ActionType::bowDraw || type == ActionType::bowRelease)) {
+				if (e.actor == people.player && bowSignal) {
 					std::lock_guard lock(g_combatMutex);
-					g_combat.ObserveBowAction(observed.epoch, type, Clock::now());
+					g_combat.ObserveBowAction(observed.epoch, type, captured);
 				}
 				Object body;
 				body.Form("actor", forms->first, e.actor).Number("type", std::to_underlying(type))
@@ -792,11 +797,22 @@ namespace recorder::plugin
 			const auto* target = Checked<RE::Actor>(e.targetActor.get());
 			const auto actorSide = PlayerSide(a_observed, actor);
 			const auto targetSide = PlayerSide(a_observed, target);
+			if (actor && !actorSide && targetSide &&
+				(e.newState.get() == RE::ACTOR_COMBAT_STATE::kCombat || e.newState.get() == RE::ACTOR_COMBAT_STATE::kSearching)) {
+				animation::QueueEnemy(a_observed.epoch, actor->GetFormID());
+			}
 			if (actorSide || targetSide) {
 				Object body;
 				body.Form("actor", actor, e.actor.get()).Form("target", target, e.targetActor.get())
 					.Number("state", static_cast<int>(e.newState.get()));
 				Emit(a_recorder, a_observed, Kind::combat, Class::normal, std::move(body));
+			}
+		}
+
+		void SwitchRace(Recorder&, const Observation& a_observed, const RE::TESSwitchRaceCompleteEvent& e)
+		{
+			if (e.subject && e.subject.get() == RE::PlayerCharacter::GetSingleton()) {
+				animation::RequestPlayerRefresh(a_observed.epoch);
 			}
 		}
 
@@ -1127,6 +1143,7 @@ namespace recorder::plugin
 		Add<RE::TESDeathEvent, Metric::death, Death>(holder);
 		Add<RE::TESEnterBleedoutEvent, Metric::bleedout, Bleedout>(holder);
 		Add<RE::TESCombatEvent, Metric::combat, Combat>(holder);
+		Add<RE::TESSwitchRaceCompleteEvent, Metric::raceSwitch, SwitchRace>(holder);
 		Add<RE::TESHitEvent, Metric::hit, Hit>(holder);
 		Add<RE::TESPlayerBowShotEvent, Metric::bowShot, BowShot>(holder);
 		Add<RE::TESSpellCastEvent, Metric::spellCast, SpellCast>(holder);

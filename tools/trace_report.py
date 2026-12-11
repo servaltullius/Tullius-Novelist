@@ -10,7 +10,7 @@ import sys
 from menu_trace import CACHE_FIELDS, SUB_FIELDS, TRACE_TAIL_NOTE, is_preempted, nearest_rank, preemption_times
 
 
-EXCLUDED = "측정 제외는 파일 쓰기 스레드입니다."
+EXCLUDED = "파일 쓰기 스레드는 측정하지 않습니다. animDrain은 개별 지표에 표시하며 프레임 합계와 프레임 관련 호출 수에서 제외합니다."
 METRIC_COST_NOTE = "metric별 기록기 몫은 중첩 자식 시간을 포함하므로 서로 더하지 마세요."
 EXCLUDED_LABEL = "제외(원본 함수 구간, 그 안의 콜백과 하위 호출 포함)"
 DROP_WINDOW_UNCOVERED = "유실 확인 불가: 구간 끝 뒤 상태 줄 없음"
@@ -121,6 +121,8 @@ def frame_times(markers, calls, qpc_hz, window):
     gap_calls = 0
     contributing = False
     for row in calls:
+        if row["metric"] == "animDrain":
+            continue
         index = bisect_right(starts, row["qpc"]) - 1
         if index in gap_indices:
             gap_calls += 1
@@ -144,7 +146,7 @@ def frame_times(markers, calls, qpc_hz, window):
     else:
         reason = "연속 프레임 번호를 가진 표식 쌍 없음"
     recorder = distribution(total for total in totals if total is not None) if contributing else None
-    recorder_reason = None if recorder else reason or "프레임 안의 depth 0 호출 표본 0"
+    recorder_reason = None if recorder else reason or "프레임 합계에 포함되는 호출 표본 0"
     return dict(frames=frames, frameReason=reason, recorderPerFrame=recorder, recorderFrameReason=recorder_reason,
                 markerCount=sum(in_window(qpc, window) for qpc in starts), outsideCalls=outside,
                 skippedFrameIntervals=len(gap_indices), skippedFrameCalls=gap_calls)

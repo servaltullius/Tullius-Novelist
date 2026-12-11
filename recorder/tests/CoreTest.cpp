@@ -1,9 +1,7 @@
 #include "EntityCache.h"
 #include "External.h"
-#include "Recorder.h"
-#if TN_MENU_TRACE
-#include "Trace.h"
-#endif
+#include "AnimState.h"
+#include "Timing.h"
 #include "../src/FormKey.h"
 #include "../src/GameData.Number.h"
 #include "../src/PollState.h"
@@ -16,6 +14,7 @@
 #include <format>
 #include <fstream>
 #include <iostream>
+#include <latch>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -29,6 +28,7 @@ using namespace std::chrono_literals;
 
 void TestDamage(const std::filesystem::path& a_root);
 void TestCombat();
+void TestAnim();
 
 namespace recorder
 {
@@ -543,6 +543,283 @@ namespace
 		std::ranges::sort(names);
 		Require(std::ranges::adjacent_find(names) == names.end(), "duplicate metric name");
 		std::cout << "event names: 30 existing Kind numbers, 28 new names, " << names.size() << " distinct metrics\n";
+	}
+
+	void AnimationMetrics(const std::filesystem::path& a_store)
+	{
+#if TN_MENU_TRACE
+		auto trace = std::make_unique<TraceCapture>(1'000'000);
+#endif
+		{
+			Recorder recorder({ .root = a_store, .runtime = "test" });
+			recorder.NewGame();
+#if TN_MENU_TRACE
+			SetTraceCalls(trace.get());
+#endif
+			{
+				Timing poll(recorder, Metric::poll);
+				Timing animPoll(recorder, Metric::animPoll);
+			}
+			{
+				Timing sink(recorder, Metric::anim);
+			}
+			{
+				Timing refresh(recorder, Metric::raceSwitch);
+			}
+			std::jthread worker([&] {
+				Timing drain(recorder, Metric::animDrain);
+			});
+			worker.join();
+#if TN_MENU_TRACE
+			SetTraceCalls(nullptr);
+#endif
+		}
+		const auto health = ReadHealth(a_store);
+		for (const auto* name : { "anim", "animPoll", "animDrain", "race.switch", "poll" }) {
+			Require(Contains(health, std::format(R"("{}":{{"n":1,)", name)), "U3 metric: histogram missing a timing sample");
+		}
+#if TN_MENU_TRACE
+		const auto* poll = trace->rows.Ready(0);
+		const auto* animPoll = trace->rows.Ready(1);
+		const auto* sink = trace->rows.Ready(2);
+		const auto* refresh = trace->rows.Ready(3);
+		const auto* drain = trace->rows.Ready(4);
+		Require(poll && poll->metric == "poll" && poll->depth == 0 && animPoll && animPoll->metric == "animPoll" &&
+			animPoll->depth == 1 && animPoll->tid == poll->tid && sink && sink->metric == "anim" && sink->depth == 0 &&
+			refresh && refresh->metric == "race.switch" && refresh->depth == 0 &&
+			drain && drain->metric == "animDrain" && drain->depth == 0 && drain->tid != poll->tid,
+			"U3 metric: expected nested animPoll, separate sink and race refresh, and background animDrain");
+		std::cout << "U3 trace OK: poll > animPoll, separate anim and race.switch rows, animDrain on worker\n";
+#endif
+		std::cout << "U3 health OK: poll, animPoll, anim, race.switch, animDrain each measured once\n";
+	}
+
+	AdapterTable AnimationAdapters()
+	{
+		AdapterNames names;
+		names[static_cast<std::size_t>(AdapterRole::animTags)] = { "weaponSwing" };
+		const auto noPlugin = [](std::string_view) -> const void* { return nullptr; };
+		return AdapterTable(names, noPlugin, noPlugin);
+	}
+
+	void AnimationCaptureLifecycle(const std::filesystem::path& a_store)
+	{
+		Recorder recorder({ .root = a_store, .runtime = "test" });
+		recorder.NewGame();
+		anim::Queue queue;
+		const auto adapters = AnimationAdapters();
+		const auto& adapter = adapters.Rows(AdapterRole::animTags).front();
+		const auto capture = [&](std::uint64_t a_epoch) {
+			queue.Capture(&adapters, a_epoch, Clock::now(), anim::player, "weaponSwing");
+		};
+		const auto open = [&](std::uint64_t a_epoch) {
+			return queue.Resume(a_epoch, [&] {
+				const auto current = recorder.Observe();
+				return current.active && current.epoch == a_epoch;
+			});
+		};
+		const auto first = recorder.Observe().epoch;
+		queue.Begin(first);
+		Require(open(first), "U3 capture: initial epoch did not open");
+		capture(first);
+
+		const auto transition = [&](auto a_change, bool a_activeAfter) {
+			const auto previous = recorder.Observe().epoch;
+			const auto hits = adapter.Hits();
+			{
+				const auto paused = queue.Pause();
+				capture(previous);
+				capture(queue.Epoch());
+				Require(queue.Epoch() == 0 && adapter.Hits() == hits, "U3 capture: paused tag counted a hit");
+				a_change();
+			}
+			const auto current = recorder.Observe();
+			capture(current.epoch);
+			Require(current.epoch > previous && !open(previous) && queue.Epoch() == 0 && adapter.Hits() == hits,
+				"U3 capture: a stale poll restarted capture during lifecycle transition");
+			queue.Begin(current.epoch);
+			Require(open(current.epoch) == a_activeAfter, "U3 capture: poll did not respect the new epoch's active state");
+			capture(previous);
+			capture(current.epoch);
+			std::uint64_t drained = 0;
+			queue.Drain(current.epoch, anim::Queue::capacity, [&](const anim::Sample&) { ++drained; });
+			const std::uint64_t expected = a_activeAfter ? 1 : 0;
+			Require(adapter.Hits() == hits + expected && drained == expected,
+				"U3 capture: resume did not accept just the active epoch");
+		};
+		transition([&] { recorder.PreLoad(); }, false);
+		transition([&] { recorder.PostLoad(false); }, true);
+		transition([&] { recorder.PreLoad(); }, false);
+		transition([&] { recorder.PostLoad(true); }, true);
+		transition([&] { recorder.Revert(); }, false);
+		transition([&] { recorder.NewGame(); }, true);
+		std::cout << "U3 capture OK: PreLoad, failed and successful PostLoad, Revert, NewGame; no paused hits\n";
+	}
+
+	void AnimationMappingRetry(const std::filesystem::path& a_store)
+	{
+		Id run;
+		{
+			Recorder recorder({ .root = a_store, .queueBytes = 16'384, .runtime = "test" });
+			recorder.NewGame();
+			const auto observed = recorder.Observe();
+			run = observed.run;
+			anim::Enemies enemies;
+			constexpr anim::EnemyStatus ready{ .alive = true, .inCombat = true, .loaded = true };
+			for (anim::ActorId id = 1; id <= anim::Enemies::capacity; ++id) {
+				Require(enemies.Track(id, ready).enemy != nullptr, "U3 mapping: actor not tracked");
+			}
+			auto& enemy = enemies.Tracked().front();
+			enemy.attachment.graph = 15;
+			unsigned attempts = 0;
+			const auto map = [&](const anim::Enemy& a_enemy) {
+				Require(a_enemy.id == 1, "U3 mapping: submitted an actor without a graph or mapping history");
+				++attempts;
+				const auto accepted = attempts == 1 ? EventAt(recorder, 1, Class::detail, 8192, Kind::animActor) :
+					recorder.RecordEvent(observed.epoch, { Kind::animActor, Class::detail, 0,
+						R"({"id":"00000001","actor":{"key":"id:00000001","name":"Enemy"}})" });
+				return accepted.has_value();
+			};
+			enemies.CheckTracked([](std::size_t) {}, map);
+			Require(attempts == 1 && !enemy.mapped, "U3 mapping: queue rejection committed a mapping");
+			enemy.attachment.graph = 0;  // The rejected mapping can retry while 3D is absent.
+			enemies.CheckTracked([&](std::size_t a_index) {
+				Require(enemies.Tracked()[a_index].id != 1, "U3 mapping: the retry poll should exclude actor 1 from rotation");
+			}, map);
+			Require(attempts == 2 && enemy.mapped, "U3 mapping: retry must run on the next poll without a rotation turn");
+			enemies.CheckTracked([](std::size_t) {}, map);
+			Require(attempts == 2, "U3 mapping: accepted mapping was submitted again");
+			enemies.Refresh(0, {}, [](anim::Attachment&, bool) {});
+			const auto reentry = enemies.Track(1, ready);
+			Require(reentry.enemy != nullptr, "U3 mapping: same run reentry refused");
+			reentry.enemy->attachment.graph = 16;
+			enemies.TryMapping(*reentry.enemy, [&] { return map(*reentry.enemy); });
+			Require(attempts == 2 && reentry.enemy->mapped, "U3 mapping: accepted mapping was lost on reentry");
+			enemies.Reset();
+			Require(enemies.Track(1, ready).enemy != nullptr && !enemies.Tracked().front().mapped,
+				"U3 mapping: a new run must clear accepted mappings");
+		}
+		const auto rows = RunText(a_store, run);
+		Require(Contains(rows, R"("first":1,"last":1,"n":{"anim.actor":1},"reason":"queue")") &&
+			Contains(rows, R"("k":"ev","seq":2,)") && Contains(rows, R"("t":"anim.actor","c":"detail")"),
+			"U3 mapping: expected one rejection and one accepted row");
+		std::cout << "U3 mapping OK: real queue rejection, retry off rotation without 3D, one acceptance through reentry, new-run reset\n";
+	}
+
+	void AnimationDrainBudget(const std::filesystem::path& a_store)
+	{
+		Id run;
+		{
+			Recorder recorder({ .root = a_store, .runtime = "test" });
+			recorder.NewGame();
+			const auto observed = recorder.Observe();
+			run = observed.run;
+			anim::Queue queue;
+			const auto adapters = AnimationAdapters();
+			queue.Begin(observed.epoch);
+			Require(queue.Resume(observed.epoch, [] { return true; }), "U3 budget: could not open the capture epoch");
+			for (std::size_t i = 0; i < anim::Queue::capacity + 3; ++i) {
+				queue.Capture(&adapters, observed.epoch, Clock::now(), anim::player, "weaponSwing");
+			}
+			const auto budget = anim::Queue::DrainLimit(recorder.DetailPerSec());
+			Require(budget == 25 && anim::Queue::DrainLimit(20) == 2 && anim::Queue::DrainLimit(0) == 1,
+				"U3 budget: wrong drain limit or minimum");
+			unsigned sent = 0;
+			const auto send = [&](const anim::Sample&) {
+				++sent;
+				Require(recorder.RecordEvent(observed.epoch, { Kind::anim, Class::detail, 0,
+					R"({"id":"player","tag":"weaponSwing","lagMs":0})" }) == sent, "U3 budget: anim record rejected");
+			};
+			const auto losses = queue.Drain(observed.epoch, budget, send);
+			const auto empty = queue.Drain(observed.epoch, budget, send);
+			Require(sent == 25 && losses.budget == 487 && losses.queue == 3 && empty.budget == 0 && empty.queue == 0,
+				"U3 budget: capped drain must discard and count the excess and the overflow");
+			recorder.RecordGap(observed.epoch, Kind::anim, GapReason::queue, losses.queue);
+			recorder.RecordGap(observed.epoch, Kind::anim, GapReason::budget, losses.budget);
+			recorder.RecordGap(observed.epoch, Kind::anim, GapReason::budget, 0);
+			Require(EventAt(recorder, 516) == 516, "U3 budget: batched gaps did not advance the sequence by their counts");
+		}
+		const auto rows = RunText(a_store, run);
+		Require(Contains(rows, R"("first":26,"last":28,"n":{"anim":3},"reason":"queue")") &&
+			Contains(rows, R"("first":29,"last":515,"n":{"anim":487},"reason":"budget")"),
+			"U3 budget: persisted queue and budget counts or ranges differ");
+		std::cout << "U3 budget OK: 25 submitted, 3 queue losses, 487 budget losses, next seq 516\n";
+	}
+
+	void AnimationDrainSubmitFailure(const std::filesystem::path& a_store)
+	{
+		Id run;
+		{
+			Recorder recorder({ .root = a_store, .runtime = "test" });
+			recorder.NewGame();
+			const auto observed = recorder.Observe();
+			run = observed.run;
+			anim::Queue queue;
+			const auto adapters = AnimationAdapters();
+			queue.Begin(observed.epoch);
+			Require(queue.Resume(observed.epoch, [] { return true; }), "U3 drain failure: could not open capture");
+			for (std::size_t i = 0; i < anim::Queue::capacity + 3; ++i) {
+				queue.Capture(&adapters, observed.epoch, Clock::now(), anim::player, "weaponSwing");
+			}
+			struct SubmitFailure {};
+			bool threw = false;
+			try {
+				queue.DrainBatch(observed.epoch, anim::Queue::DrainLimit(recorder.DetailPerSec()),
+					[&](anim::Queue::DrainLosses a_losses) {
+						recorder.RecordGap(observed.epoch, Kind::anim, GapReason::queue, a_losses.queue);
+						recorder.RecordGap(observed.epoch, Kind::anim, GapReason::budget, a_losses.budget);
+					}, [](const anim::Sample&) -> bool { throw SubmitFailure{}; });
+			} catch (const SubmitFailure&) {
+				threw = true;
+			}
+			Require(threw, "U3 drain failure: sample submission did not throw");
+			Require(EventAt(recorder, 491) == 491, "U3 drain failure: both gaps must precede the failed submission");
+		}
+		const auto rows = RunText(a_store, run);
+		Require(Contains(rows, R"("first":1,"last":3,"n":{"anim":3},"reason":"queue")") &&
+			Contains(rows, R"("first":4,"last":490,"n":{"anim":487},"reason":"budget")") &&
+			!Contains(rows, R"("t":"anim","c":"detail")"),
+			"U3 drain failure: expected both persisted gaps and no sample row");
+		std::cout << "U3 drain failure OK: 3 queue losses and 487 budget losses persisted before submission threw\n";
+	}
+
+	void AnimationWorkerShutdown(const std::filesystem::path& a_store)
+	{
+		Id run;
+		{
+			const auto adapters = AnimationAdapters();
+			anim::Queue queue;
+			Recorder recorder({ .root = a_store, .runtime = "test", .detailPerSec = 200 });
+			recorder.NewGame();
+			const auto observed = recorder.Observe();
+			run = observed.run;
+			queue.Begin(observed.epoch);
+			Require(queue.Resume(observed.epoch, [] { return true; }), "U3 shutdown: capture did not open");
+			queue.Capture(&adapters, observed.epoch, Clock::now(), anim::player, "weaponSwing");
+			std::latch draining(1), stopRequested(1);
+			std::optional<std::uint64_t> accepted;
+			{
+				// Same ownership order as the plugin's joinable startup path.
+				std::jthread worker([&](std::stop_token a_stop) {
+					std::stop_callback onStop(a_stop, [&] { stopRequested.count_down(); });
+					bool captured = false;
+					queue.Drain(observed.epoch, 1, [&](const anim::Sample& a_sample) {
+						captured = a_sample.Tag() == "weaponSwing";
+					});
+					draining.count_down();
+					stopRequested.wait();
+					if (captured) {
+						accepted = recorder.RecordEvent(observed.epoch, { Kind::anim, Class::detail, 0,
+							R"({"id":"player","tag":"weaponSwing","lagMs":0})" });
+					}
+				});
+				draining.wait();
+			}
+			Require(accepted == 1, "U3 shutdown: worker did not finish its in-flight submission before recorder teardown");
+		}
+		Require(Contains(RunText(a_store, run), R"("t":"anim","c":"detail")"),
+			"U3 shutdown: recorder writer did not persist the worker's last submission");
+		std::cout << "U3 shutdown OK: request stop, join animation worker, close recorder and persist its last submission\n";
 	}
 
 #if TN_MENU_TRACE
@@ -1962,6 +2239,13 @@ int wmain(int argc, wchar_t* argv[])
 		Condition1State(root / "state");
 		TestDamage(root / "damage-lifecycle");
 		TestCombat();
+		TestAnim();
+		AnimationCaptureLifecycle(root / "anim-lifecycle");
+		AnimationMappingRetry(root / "anim-mapping");
+		AnimationDrainBudget(root / "anim-budget");
+		AnimationDrainSubmitFailure(root / "anim-drain-failure");
+		AnimationWorkerShutdown(root / "anim-shutdown");
+		AnimationMetrics(root / "anim-metrics");
 		Condition1Baseline(root / "baseline");
 		Condition1CompletedQuests(root / "completed-quests", points);
 		Condition3Queue(root / "queue", points);
