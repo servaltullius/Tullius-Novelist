@@ -140,14 +140,14 @@
   - 원자적 설치 순서(`seen` 먼저 `store` → `write_vfunc` → 다르면 `previous`로 갱신)와 `try/catch` 경계(원본 함수는 `try` 밖에서 항상 정확히 1회 호출)는 `probe/src/DamageHook.cpp` 0.0.12를 그대로 계승한다.
   - INI `[Hooks] DamageHook=1`(기본 1)로 비상 비활성화 스위치를 둔다.
 - **활성 상태 확인, 빠른 필터와 포인터 검사**:
-  - 영구 훅이므로 `Recorder::Observe()`로 **`observed.active`가 아니면 즉시 `a_original`만 호출하고 반환**한다(`_loading` 중·`Revert` 후 오염 차단).
+  - 영구 훅이므로 `Recorder::Observe()`로 **`observed.active`가 아니면 즉시 `a_original`만 호출하고 반환**한다(`_loading` 중·`Revert` 후 오염 차단). (U1 구현에서 순서를 바꿈: 아래 주소 필터를 먼저 하고 통과한 호출만 `Observe()`를 부른다. `Observe()`가 기록기 뮤텍스를 잡으므로 NPC끼리의 피해가 그 잠금을 타지 않게 하려는 것이다. 결과는 같다.)
   - `PreLoad`·`Revert`·실행 전환 시 동료 포인터 스냅샷, `DotState`, `prevHpAfter`, `crisis` 상태를 즉시 초기화한다.
   - 첫머리에서 주소 비교만으로 `player` 또는 `PublishTeammatePointers()` 스냅샷(잠금 없는 원자적 읽기용 소형 고정 배열)에 `a_this`나 `a_attacker`가 속할 때만 통과한다. 그 외 NPC 대 NPC 피해는 즉시 `a_original` 호출 후 반환한다.
-  - `player` 주소는 검사를 생략하고, 나머지 비-null 포인터는 **`Checked<RE::Actor>`**(`GameData.cpp:57-78` `LiveForm`: 0x20B 헤더 `CopyExact` + `.rdata` vtable + `LookupByID` 주소 일치 + `ActorCharacter` 타입 검증)로 검증해 해제·재사용 포인터의 타입 혼동(ABA)을 차단한다. 0단계 전용이던 `ModuleOf` 호출자 조회는 넣지 않는다.
+  - (U1 구현에서 바꿈: 대상 `a_this`는 엔진이 그 객체의 vtable로 가상 호출한 수신자라 검사하지 않고 null만 거른다. 공격자 검증이 실패하면 대상 피해는 `attacker: null`, `attackerUnverified: true`로 남긴다.) `player` 주소는 검사를 생략하고, 나머지 비-null 포인터는 **`Checked<RE::Actor>`**(`GameData.cpp:57-78` `LiveForm`: 0x20B 헤더 `CopyExact` + `.rdata` vtable + `LookupByID` 주소 일치 + `ActorCharacter` 타입 검증)로 검증해 해제·재사용 포인터의 타입 혼동(ABA)을 차단한다. 0단계 전용이던 `ModuleOf` 호출자 조회는 넣지 않는다.
 - **값 기록, 평가 순서, DoT 묶기, 승격**:
   - **체력 조회**: `a_original` 호출 전 `hpAfter`(실측상 이미 깎인 체력)와 **`hpMax = target->GetActorValueMax(RE::ActorValue::kHealth)`**(임시 체력 버프 포함, `Actor.cpp:351-355`)를 읽는다. `reported = a_damage`(음수).
   - **엄격한 평가 순서**:
-    1. **지속 피해(DoT) 묶기 먼저**: `attacker == nullptr && a_damage < 0.0f && a_damage > -0.5f`이면 건마다 `damage`를 넣지 않고 대상별 5초 창(`DotState`: `ticks`, `total`, `minHpAfter`, `hpMax`)에 합산한다. 폴링 작업에서 창이 만료되면 `MagicTarget::VisitEffects`로 체력 관련 활성 효과 후보를 모아 `t:"damage.dot"`, `c:"detail"` 1줄로 기록한다.
+    1. **지속 피해(DoT) 묶기 먼저**: `a_damage < 0.0f && a_damage > -0.5f`이면(공격자 무관, U1 게임 확인으로 바꿈: 이 모드팩의 화염 주문은 공격자가 있는 −0.28짜리 틱을 초당 약 60번 보낸다) 건마다 `damage`를 넣지 않고 (대상, 공격자)별 5초 창(`DotState`: `ticks`, `total`, `minHpAfter`, `hpMax`)에 합산한다. 폴링 작업에서 창이 만료되면 `MagicTarget::VisitEffects`로 체력 관련 활성 효과 후보를 모아 `t:"damage.dot"`, `c:"detail"` 1줄로 기록한다(`attacker` 포함).
     2. **무효 통지 구분**: DoT가 아니고 `attacker == nullptr`이며 `hpAfter >= hpMax - 0.01f`이고 직전 해당 대상의 `hpAfter`보다 줄지 않은 호출은 `ignored: true`로 표시한다(로딩 직후 -100/-50 무효 통지 구분, 설계 4.3 2번).
     3. **일반 피해·큰 피해 승격**: `t:"damage"`, `c:"detail"`(`target`, `attacker`, `reported`, `hpAfter`, `hpMax`, `ignored?`). 무효 통지가 아니고 `hpMax > 0 && -a_damage / hpMax >= BigHitPct`(INI 기본 `0.25`)이면 `c:"critical"`, `bigHit: true`로 승격한다.
     4. **위기(`crisis`)**: 대상이 플레이어이고 무효 통지가 아닐 때, 체력 비율 `hpAfter / hpMax`가 `0.50`, `0.25`, `0.10` 아래로 처음 내려가면 `t:"crisis"`, `c:"critical"`, `d:{"band":50|25|10,"hpAfter":…,"hpMax":…,"attacker":…}`를 기록한다. 각 단계의 회복 리셋(`>= 0.55`, `>= 0.30`, `>= 0.15`)은 **`Poll()` 500ms 분주(2.7절)와 실행 전환에서 수행**한다(피해 훅이 불리지 않는 포션·회복·수면 회복을 놓치지 않기 위해).
@@ -260,7 +260,7 @@ AnimTags=
 |---|---|---|
 | B1 | 피해 훅 공존 및 예외 안전 | AE 1.6.1170(TAKEALOOK)에서 Calamity Affixes보다 늦게 설치되어 세 슬롯 모두 이어 부름, Calamity 이중 발동 0, TrueHUD 공존 확인. `CoreTest`(훅 디스패치 템플릿)에서 잘못된 포인터·예외 주입 시 원본 함수가 정확히 1회 호출됨을 단위 시험으로 검증하고, 게임 내 `LiveForm` 자가 시험 통과 확인 |
 | B2 | 세부 활동 실기 대조 | 아래 5개 영역을 화면과 대조: ① 전투·피해(`damage`, `damage.dot` 5초 묶기, `bigHit`, `crisis` 발동 + **회복 후 재발동**, `hit`, `parry` 4→1 디바운스, `crit`, `disarm`, `kill`+`killMove`, `bowShot(fullDraw)`, `action`, `spell.cast`, `shout`, `soul.trap`) ② 효과 필터(`effect` 해로운/허용 기록 + `HeightSizeFix` 무시) ③ 애니메이션(플레이어 + 전투 중 적 ≤32 상한 + `anim.actor` 개체 조인 + 변신 재부착) ④ 생존·생활(`consume` 체력 비율, 독 바르기 `consume`/`poison.apply` 확인, `equip.combat`, `barter.merchant`+`item`+`ItemNoise`, `activate`, `lock` 거리 필터, `lock.picked`, `pickpocket`, `chest`, `furniture`, `stat`) ⑤ `health.json` `adapters` 로드·수신 카운터 확인 |
-| B3 | 성능·용량 측정 및 압축 판정 | 10명 이상 전투 포함 실측에서 ① 개별 싱크·피해 훅 p99 ≤20µs(초과 시 원인 분리 기록) ② **프레임당 싱크 합계 최대치 및 10명 이상 전투 프레임 타임 변화** 확인 ③ `saveUs` ≤1ms ④ 시간당 JSONL 크기 실측 → 4장 기준(5MB/h)으로 압축 여부 확정 |
+| B3 | 성능·용량 측정 및 압축 판정 | 10명 이상 전투 포함 실측에서 ① 개별 싱크·피해 훅 p99 ≤20µs(초과 시 원인 분리 기록. 사용자 결정 12-11: 피해 훅에서 사건 줄을 만드는 호출은 p99 ≤40µs. 남은 비용이 1-2a의 안전 읽기 `ReadProcessMemory`라 안전성을 유지하기로 함) ② **프레임당 싱크 합계 최대치 및 10명 이상 전투 프레임 타임 변화** 확인 ③ `saveUs` ≤1ms ④ 시간당 JSONL 크기 실측 → 4장 기준(5MB/h)으로 압축 여부 확정 |
 | B4 | **4시간 대형 모드팩 안정성 시험** | TAKEALOOK에서 누적 4시간 이상 플레이 동안 기록기 원인 CTD 0건, `check_store.py` exit 0, 모든 세이브 포인트 `--point`에서 손상(`rc=1`) 및 비정상 끊김(`rc=2`: `queue`/누락) 0건(`budget` 접기 횟수는 별도 기록) |
 
 ---
