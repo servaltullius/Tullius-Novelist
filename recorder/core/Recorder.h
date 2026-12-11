@@ -126,6 +126,7 @@ namespace recorder
 		std::atomic_uint64_t journalDropped{};
 		std::atomic_uint64_t journalEmpty{};
 		std::atomic_uint64_t questTextMissing{};
+		std::atomic_uint64_t barterMerchantMissing{};
 		std::array<std::atomic_uint64_t, static_cast<std::size_t>(ExternalRejection::count)> externalRejected{};
 		std::atomic<StatBaselineStatus> statBaseline{ StatBaselineStatus::pending };
 	};
@@ -159,6 +160,7 @@ namespace recorder
 		std::optional<std::uint64_t> RecordEvent(std::uint64_t a_epoch, Event a_event,
 			BaselinePhase a_baselinePhase = BaselinePhase::initial);
 		void RecordGap(std::uint64_t a_epoch, Kind a_kind, GapReason a_reason, std::uint32_t a_count = 1);
+		void SetStatBaselineStatus(Id a_run, StatBaselineStatus a_status);
 		Diagnostics& Counts() noexcept { return _diagnostics; }
 		const HookSettings& Hooks() const noexcept { return _options.hooks; }
 		std::size_t DetailPerSec() const noexcept { return _options.detailPerSec; }

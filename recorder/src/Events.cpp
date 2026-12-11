@@ -3,6 +3,7 @@
 #include "DamageHook.h"
 #include "External.h"
 #include "GameData.h"
+#include "LifeRules.h"
 #include "QuestText.h"
 #include "Text.h"
 #include "World.h"
@@ -415,10 +416,9 @@ namespace recorder::plugin
 			return actor && actor->IsPlayerTeammate();
 		}
 
-		const RE::TESForm* CheckedReference(const void* a_pointer)
+		const RE::TESObjectREFR* CheckedReference(const void* a_pointer)
 		{
-			const auto* form = LiveForm(a_pointer);
-			return form && form->AsReference() ? form : nullptr;
+			return CheckedReferenceForm(a_pointer, LiveForm);
 		}
 
 		void LoadParryDetails(const AdapterTable* a_adapters)
@@ -816,10 +816,14 @@ namespace recorder::plugin
 			}
 		}
 
-		void Container(Recorder& a_recorder, const Observation& a_observed, const RE::TESContainerChangedEvent& e)
+		void Container(Recorder& a_recorder, const RE::TESContainerChangedEvent& e)
 		{
 			const auto* player = RE::PlayerCharacter::GetSingleton();
 			if (!player || (e.oldContainer != player->GetFormID() && e.newContainer != player->GetFormID())) {
+				return;
+			}
+			const auto observed = a_recorder.Observe();
+			if (!observed.active) {
 				return;
 			}
 			Object body;
@@ -827,18 +831,21 @@ namespace recorder::plugin
 			const auto* item = RE::TESForm::LookupByID(e.baseObj);
 			if (item && item->IsBoundObject()) {
 				body.Form("item", item);
+				if (life::MarkItemNoise(a_recorder.Adapters(), item->GetFile(0))) {
+					body.Flag("noise", true);
+				}
 			} else if (e.baseObj) {
 				body.Number("itemId", e.baseObj);
 			}
 			for (const auto& [key, id] : { std::pair{ "from", e.oldContainer }, { "to", e.newContainer } }) {
 				if (const auto* form = RE::TESForm::LookupByID(id); form && form->AsReference()) {
-					NoteTeammate(a_observed, form->As<RE::Actor>());
+					NoteTeammate(observed, form->As<RE::Actor>());
 					body.Form(key, form);
 				} else if (id) {
 					body.Number(std::string(key) + "Id", id);
 				}
 			}
-			Emit(a_recorder, a_observed, Kind::item, Class::normal, std::move(body));
+			Emit(a_recorder, observed, Kind::item, Class::normal, std::move(body));
 		}
 
 		void Craft(Recorder& a_recorder, const Observation& a_observed, const RE::ItemCrafted::Event& e)
@@ -867,7 +874,7 @@ namespace recorder::plugin
 
 		void Baseline(Recorder& a_recorder, RE::PlayerCharacter& a_player, const Observation& a_observed);
 
-		enum class MenuId { main, race, map, loading };
+		enum class MenuId { main, race, map, loading, dialogue, barter };
 		constexpr std::array menuNames{
 			RE::MainMenu::MENU_NAME, RE::RaceSexMenu::MENU_NAME, RE::MapMenu::MENU_NAME, RE::LoadingMenu::MENU_NAME,
 			RE::DialogueMenu::MENU_NAME, RE::BarterMenu::MENU_NAME, RE::ContainerMenu::MENU_NAME,
@@ -876,6 +883,30 @@ namespace recorder::plugin
 		};
 		std::array<const char*, menuNames.size()> g_menuAddresses{};
 		const char* g_externalAddress{};
+
+		void BarterMerchant(Recorder& a_recorder, const Observation& a_observed)
+		{
+			using Ref = RE::NiPointer<RE::TESObjectREFR>;
+			const RE::MenuTopicManager* topics = nullptr;
+			const auto merchant = life::FindMerchant(
+				[](const Ref& a_merchant) { return CheckedReference(a_merchant.get()); },
+				[] {
+					const auto handle = RE::BarterMenu::GetTargetRefHandle();
+					return handle ? RE::TESObjectREFR::LookupByHandle(handle) : Ref{};
+				},
+				[&] {
+					topics = RE::MenuTopicManager::GetSingleton();
+					return topics ? topics->speaker.get() : Ref{};
+				},
+				[&] { return topics ? topics->lastSpeaker.get() : Ref{}; });
+			if (!merchant) {
+				a_recorder.Counts().barterMerchantMissing.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+			Object body;
+			body.Form("merchant", merchant.get());
+			Emit(a_recorder, a_observed, Kind::barterMerchant, Class::normal, std::move(body));
+		}
 
 #if TN_MENU_TRACE
 		void TraceInactiveMenu(MenuTraceSample& a_trace, const RE::MenuOpenCloseEvent& a_event) noexcept
@@ -986,10 +1017,14 @@ namespace recorder::plugin
 					auto json = body.Finish();
 					bodyTime.Finish();
 					a_trace->emitted = Emit(a_recorder, observed, Kind::menu, Class::low, std::move(json)).has_value();
-					return;
-				}
+				} else
 #endif
-				Emit(a_recorder, observed, Kind::menu, Class::low, std::move(body));
+				{
+					Emit(a_recorder, observed, Kind::menu, Class::low, std::move(body));
+				}
+			}
+			if (menu == MenuId::barter && e.opening) {
+				BarterMerchant(a_recorder, observed);
 			}
 		}
 
@@ -1005,16 +1040,167 @@ namespace recorder::plugin
 			}
 		}
 
-		void Equip(Recorder&, const Observation& a_observed, const RE::TESEquipEvent& e)
+		life::EquipItem EquipType(RE::TESForm* a_item)
 		{
-			const auto* actor = Checked<RE::Actor>(e.actor.get());
-			if (!PlayerSide(a_observed, actor)) {
+			using Item = life::EquipItem;
+			if (!a_item) {
+				return Item::other;
+			}
+			static_assert(static_cast<unsigned>(RE::FormType::Book) == 27);
+			switch (a_item->GetFormType()) {
+			case RE::FormType::Book:
+				return Item::book;
+			case RE::FormType::AlchemyItem:
+				return Item::alchemy;
+			case RE::FormType::Weapon:
+				return Item::weapon;
+			case RE::FormType::Armor:
+				return a_item->As<RE::TESObjectARMO>()->IsShield() ? Item::shield : Item::other;
+			case RE::FormType::Ammo:
+				return a_item->As<RE::TESAmmo>()->IsBolt() ? Item::other : Item::arrow;
+			default:
+				return Item::other;
+			}
+		}
+
+		void Equip(Recorder& a_recorder, const RE::TESEquipEvent& e)
+		{
+			const RE::TESObjectREFR* player = RE::PlayerCharacter::GetSingleton();
+			// The event holds this reference. Its current teammate flag also admits newly seen followers.
+			if (!life::IsEquipCandidate<RE::Actor>(e.actor.get(), player)) {
 				return;
 			}
-			const auto* object = RE::TESForm::LookupByID(e.baseObject);
-			if (!object || !object->Is(RE::FormType::Book)) {
-				NoteEquipChange(a_observed, actor->GetFormID());
+			const auto observed = a_recorder.Observe();
+			if (!observed.active) {
+				return;
 			}
+			const auto* actor = Checked<RE::Actor>(e.actor.get());
+			if (!PlayerSide(observed, actor)) {
+				return;
+			}
+			auto* item = RE::TESForm::LookupByID(e.baseObject);
+			const auto decision = life::ClassifyEquip(EquipType(item), e.baseObject, e.equipped,
+				actor == player && actor->IsInCombat());
+			if (decision.settle) {
+				NoteEquipChange(observed, actor->GetFormID());
+			}
+			if (decision.consume && (actor == player || actor->Is3DLoaded())) {
+				const auto* alchemy = item->As<RE::AlchemyItem>();
+				using AV = RE::ActorValue;
+				const auto ratio = [actor](AV a_value) {
+					const auto current = actor->AsActorValueOwner()->GetActorValue(a_value);
+					return life::ResourceRatio(current, actor->GetActorValueMax(a_value));
+				};
+				Object body;
+				body.Form("actor", actor).Form("item", alchemy)
+					.Text("kind", life::ConsumableKind(alchemy->IsFood(), alchemy->IsPoison()))
+					.Number("hpPct", ratio(AV::kHealth)).Number("mpPct", ratio(AV::kMagicka))
+					.Number("spPct", ratio(AV::kStamina));
+				Emit(a_recorder, observed, Kind::consume, Class::normal, std::move(body));
+			}
+			if (decision.combat) {
+				Object body;
+				body.Form("actor", actor).Form("item", item).Flag("equipped", e.equipped);
+				Emit(a_recorder, observed, Kind::equipCombat, Class::detail, std::move(body));
+			}
+		}
+
+		void Activate(Recorder& a_recorder, const RE::TESActivateEvent& e)
+		{
+			const auto* player = RE::PlayerCharacter::GetSingleton();
+			if (!player || e.actionRef.get() != player || !e.objectActivated) {
+				return;
+			}
+			if (const auto observed = a_recorder.Observe(); observed.active) {
+				const auto* target = e.objectActivated.get();
+				Object body;
+				body.Form("target", CheckedReference(target), target).Flag("sneaking", player->IsSneaking());
+				Emit(a_recorder, observed, Kind::activate, Class::detail, std::move(body));
+			}
+		}
+
+		life::LockPlace LockPlace(const RE::TESObjectREFR& a_ref)
+		{
+			const auto* cell = a_ref.GetParentCell();
+			if (!cell) {
+				return {};
+			}
+			const auto interior = cell->IsInteriorCell();
+			return { cell, interior ? nullptr : cell->GetRuntimeData().worldSpace, interior };
+		}
+
+		void LockChanged(Recorder& a_recorder, const RE::TESLockChangedEvent& e)
+		{
+			const RE::TESObjectREFR* player = RE::PlayerCharacter::GetSingleton();
+			if (!player) {
+				return;
+			}
+			const auto* target = life::NearbyLockTarget(*player, e.lockedObject.get(), CheckedReference, LockPlace,
+				[](const RE::TESObjectREFR& a_ref) { return a_ref.GetPosition(); });
+			if (!target) {
+				return;
+			}
+			if (const auto observed = a_recorder.Observe(); observed.active) {
+				const auto level = target->GetLockLevel();
+				const auto locked = level != RE::LOCK_LEVEL::kUnlocked;
+				Object body;
+				body.Form("target", target).Flag("locked", locked);
+				if (locked) {
+					body.Number("level", static_cast<int>(level));
+				}
+				Emit(a_recorder, observed, Kind::lock, Class::normal, std::move(body));
+			}
+		}
+
+		template <Kind K, Class C, class E>
+		void EmptyLifeEvent(Recorder& a_recorder, const Observation& a_observed, const E&)
+		{
+			static_assert(std::is_empty_v<E>);
+			Emit(a_recorder, a_observed, K, C, Object{});
+		}
+
+		RE::BSTEventSource<RE::PoisonedWeapon::Event>* PoisonedWeaponSource()
+		{
+			// CommonLib declares the event only. The game's poison stat sink registers
+			// through this getter on SE 1.5.97, AE 1.6.1170 and AE 1.7.104.
+			static const REL::Relocation<decltype(&PoisonedWeaponSource)> get{ RELOCATION_ID(40058, 41069) };
+			return get();
+		}
+
+		void Pickpocket(Recorder& a_recorder, const Observation& a_observed, const RE::ItemsPickpocketed::Event& e)
+		{
+			Object body;
+			body.Number("numItems", e.numItems);
+			Emit(a_recorder, a_observed, Kind::pickpocket, Class::normal, std::move(body));
+		}
+
+		void Furniture(Recorder& a_recorder, const RE::TESFurnitureEvent& e)
+		{
+			const auto* player = RE::PlayerCharacter::GetSingleton();
+			if (!player || e.actor.get() != player || !e.targetFurniture) {
+				return;
+			}
+			if (const auto observed = a_recorder.Observe(); observed.active) {
+				const auto* target = Checked<RE::TESObjectREFR>(e.targetFurniture.get());
+				Object body;
+				body.Form("furniture", target, e.targetFurniture.get())
+					.Flag("entering", e.type == RE::TESFurnitureEvent::FurnitureEventType::kEnter);
+				const auto* base = target ? target->GetBaseObject() : nullptr;
+				if (const auto* furniture = base ? base->As<RE::TESFurniture>() : nullptr) {
+					const auto bench = furniture->workBenchData.benchType.get();
+					if (bench != RE::TESFurniture::WorkBenchData::BenchType::kNone) {
+						body.Number("benchType", static_cast<unsigned>(bench));
+					}
+				}
+				Emit(a_recorder, observed, Kind::furniture, Class::detail, std::move(body));
+			}
+		}
+
+		void TrackedStat(Recorder& a_recorder, const Observation& a_observed, const RE::TESTrackedStatsEvent& e)
+		{
+			Object body;
+			body.Text("stat", CopyText(e.stat)).Number("value", e.value);
+			Emit(a_recorder, a_observed, Kind::stat, Class::normal, std::move(body));
 		}
 
 		void Baseline(Recorder& a_recorder, RE::PlayerCharacter& a_player, const Observation& a_observed)
@@ -1121,6 +1307,7 @@ namespace recorder::plugin
 		}
 		const auto teammates = KnownTeammates(a_observed.run);
 		if (!menus.main && !menus.loading) {
+			PollStatBaseline(a_recorder, a_observed);
 			PollScene(a_recorder, a_player, a_observed, teammates);
 		}
 		damage::Poll(a_recorder, a_player, a_observed, teammates);
@@ -1152,6 +1339,10 @@ namespace recorder::plugin
 		Add<RE::TESSleepStopEvent, Metric::sleep, Rest<RE::TESSleepStopEvent>>(holder);
 		Add<RE::TESWaitStopEvent, Metric::wait, Rest<RE::TESWaitStopEvent>>(holder);
 		Add<RE::TESEquipEvent, Metric::equip, Equip>(holder);
+		Add<RE::TESActivateEvent, Metric::activate, Activate>(holder);
+		Add<RE::TESLockChangedEvent, Metric::lock, LockChanged>(holder);
+		Add<RE::TESFurnitureEvent, Metric::furniture, Furniture>(holder);
+		Add<RE::TESTrackedStatsEvent, Metric::stat, TrackedStat>(holder);
 		Add<RE::TESFastTravelEndEvent, Metric::fastTravel, FastTravel>(
 			holder ? holder->GetEventSource<RE::TESFastTravelEndEvent>() : nullptr);
 		Add<RE::QuestStatus::Event, Metric::questStatus, QuestStatus>(RE::QuestStatus::GetEventSource());
@@ -1169,6 +1360,13 @@ namespace recorder::plugin
 		Add<RE::ActorKill::Event, Metric::kill, Kill>(RE::ActorKill::GetEventSource());
 		Add<RE::ShoutAttack::Event, Metric::shout, Shout>(RE::ShoutAttack::GetEventSource());
 		Add<RE::SoulsTrapped::Event, Metric::soulTrap, SoulTrap>(RE::SoulsTrapped::GetEventSource());
+		Add<RE::PoisonedWeapon::Event, Metric::poisonApply,
+			EmptyLifeEvent<Kind::poisonApply, Class::normal, RE::PoisonedWeapon::Event>>(PoisonedWeaponSource());
+		Add<RE::LocksPicked::Event, Metric::lockPicked,
+			EmptyLifeEvent<Kind::lockPicked, Class::normal, RE::LocksPicked::Event>>(RE::LocksPicked::QEventSource());
+		Add<RE::ItemsPickpocketed::Event, Metric::pickpocket, Pickpocket>(RE::ItemsPickpocketed::GetEventSource());
+		Add<RE::ChestsLooted::Event, Metric::chest,
+			EmptyLifeEvent<Kind::chest, Class::detail, RE::ChestsLooted::Event>>(RE::ChestsLooted::GetEventSource());
 		Add<RE::MenuOpenCloseEvent, Metric::menu, Menu>(RE::UI::GetSingleton());
 		Add<SKSE::ModCallbackEvent, Metric::external, External>(SKSE::GetModCallbackEventSource());
 		Add<SKSE::ActionEvent, Metric::action, Action>(SKSE::GetActionEventSource());

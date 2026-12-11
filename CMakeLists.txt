@@ -87,6 +87,7 @@ add_library(recorder_core STATIC
     recorder/core/DamageState.cpp
     recorder/core/External.cpp
     recorder/core/Format.cpp
+    recorder/core/LifeRules.cpp
     recorder/core/Recorder.cpp
     recorder/core/Settings.cpp
     recorder/core/Store.cpp
@@ -106,6 +107,7 @@ add_executable(recorder_core_test EXCLUDE_FROM_ALL
     recorder/tests/CoreTest.cpp
     recorder/tests/DamageTest.cpp
     recorder/tests/CombatTest.cpp
+    recorder/tests/LifeTest.cpp
 )
 target_link_libraries(recorder_core_test PRIVATE recorder_core)
 target_compile_definitions(recorder_core_test PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
