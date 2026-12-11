@@ -260,7 +260,7 @@ AnimTags=
 |---|---|---|
 | B1 | 피해 훅 공존 및 예외 안전 | AE 1.6.1170(TAKEALOOK)에서 Calamity Affixes보다 늦게 설치되어 세 슬롯 모두 이어 부름, Calamity 이중 발동 0, TrueHUD 공존 확인. `CoreTest`(훅 디스패치 템플릿)에서 잘못된 포인터·예외 주입 시 원본 함수가 정확히 1회 호출됨을 단위 시험으로 검증하고, 게임 내 `LiveForm` 자가 시험 통과 확인 |
 | B2 | 세부 활동 실기 대조 | 아래 5개 영역을 화면과 대조: ① 전투·피해(`damage`, `damage.dot` 5초 묶기, `bigHit`, `crisis` 발동 + **회복 후 재발동**, `hit`, `parry` 4→1 디바운스, `crit`, `disarm`, `kill`+`killMove`, `bowShot(fullDraw)`, `action`, `spell.cast`, `shout`, `soul.trap`) ② 효과 필터(`effect` 해로운/허용 기록 + `HeightSizeFix` 무시) ③ 애니메이션(플레이어 + 전투 중 적 ≤32 상한 + `anim.actor` 개체 조인 + 변신 재부착) ④ 생존·생활(`consume` 체력 비율, 독 바르기 `consume`/`poison.apply` 확인, `equip.combat`, `barter.merchant`+`item`+`ItemNoise`, `activate`, `lock` 거리 필터, `lock.picked`, `pickpocket`, `chest`, `furniture`, `stat`) ⑤ `health.json` `adapters` 로드·수신 카운터 확인 |
-| B3 | 성능·용량 측정 및 압축 판정 | 10명 이상 전투 포함 실측에서 ① 개별 싱크·피해 훅 p99 ≤20µs(초과 시 원인 분리 기록. 사용자 결정 12-11: 피해 훅에서 사건 줄을 만드는 호출은 p99 ≤40µs. 남은 비용이 1-2a의 안전 읽기 `ReadProcessMemory`라 안전성을 유지하기로 함) ② **프레임당 싱크 합계 최대치 및 10명 이상 전투 프레임 타임 변화** 확인 ③ `saveUs` ≤1ms ④ 시간당 JSONL 크기 실측 → 4장 기준(5MB/h)으로 압축 여부 확정 |
+| B3 | 성능·용량 측정 및 압축 판정 | 10명 이상 전투 포함 실측에서 ① 개별 싱크·피해 훅 p99 ≤20µs(초과 시 원인 분리 기록. 사용자 결정 12-11: 사건 줄을 만드는 호출(피해 훅과 모든 싱크)은 p99 ≤40µs, 사건을 내지 않는 경로는 ≤20µs. 남은 비용이 1-2a의 안전 읽기 `ReadProcessMemory`와 개체 JSON이라 안전성을 유지하기로 함) ② **프레임당 싱크 합계 최대치 및 10명 이상 전투 프레임 타임 변화** 확인 ③ `saveUs` ≤1ms ④ 시간당 JSONL 크기 실측 → 4장 기준(5MB/h)으로 압축 여부 확정 |
 | B4 | **4시간 대형 모드팩 안정성 시험** | TAKEALOOK에서 누적 4시간 이상 플레이 동안 기록기 원인 CTD 0건, `check_store.py` exit 0, 모든 세이브 포인트 `--point`에서 손상(`rc=1`) 및 비정상 끊김(`rc=2`: `queue`/누락) 0건(`budget` 접기 횟수는 별도 기록) |
 
 ---
