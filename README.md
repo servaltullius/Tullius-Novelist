@@ -1,6 +1,18 @@
 # Tullius Novelist (툴리우스 소설가)
 
-> 상태: **1단계 개발 중, 아직 배포 전**. 1단계 1-1 기록기(`recorder/`, 0.1.1)를 AE 1.6.1170에서 302회 실행까지 확인했습니다. 1-2a 기록기(0.2.0: 저널 문장, 장면 재료, 빠른 이동, 외부 사건 ModEvent)는 게임 안 확인까지 마쳐 완료했습니다([판정](docs/stage1-2-plan.md) 9.11절). 다음은 1-2b(피해 훅과 세부 활동)입니다. 0단계 계측 플러그인(`probe/`, 0.0.13)은 동결했습니다.
+> 상태: **1단계 개발 중, 아직 배포 전**. 1단계 1-1 기록기(`recorder/`, 0.1.1)를 AE 1.6.1170에서 302회 실행까지 확인했습니다. 1-2a 기록기(0.2.0: 저널 문장, 장면 재료, 빠른 이동, 외부 사건 ModEvent)는 게임 안 확인까지 마쳐 완료했습니다([판정](docs/stage1-2-plan.md) 9.11절). [1-2b(피해 훅과 세부 활동)](#1-2b-검증-현황)는 검증 중입니다. 0단계 계측 플러그인(`probe/`, 0.0.13)은 동결했습니다.
+
+## 1-2b 검증 현황
+
+2026-12-21 대조 기준으로 `stage1/1-2b`의 `7e918bf`까지 확인했습니다. 기록기 0.3.0의 배포 판정은 남아 있습니다.
+
+- **V1 실기 대조**에서 자동으로 관측한 범위는 [실행 기록](docs/stage1-2b-execution.md#v1-b2-실기-대조)에 남겼습니다. [사람 플레이 점검](docs/stage1-2b-checklist.md)과 어댑터 신호 대조가 남았습니다. 관측 기회가 없었던 항목은 통과로 세지 않습니다.
+- **V2 전투 성능**은 판정을 보류합니다. [같은 자료를 재집계](docs/stage1-2b-execution.md#v2-재검산--10명-전투-hit-2026-12-15)하면 389건의 p99는 42.1µs이고 코어가 바뀐 한 건을 추가로 제외하면 388건에서 38.8µs입니다. 40µs 기준 판정이 달라지므로 제외 규칙을 먼저 정하고 같은 조건에서 다시 측정해야 합니다.
+- **V3 안정성과 용량**은 [검증 절차](docs/stage1-2b-execution.md#v3-b4-안정성과-b3-용량)에 따라 누적 4시간 이상의 실제 플레이에서 저장 지점과 복구 결과, 시간당 기록량을 확인해야 합니다. V2 결과로 V3를 대신할 수 없습니다.
+
+다음 검증 후에는 [실행 기록](docs/stage1-2b-execution.md)에 조건과 결과를 보존하고 이 절에 최신 판정과 남은 작업을 반영합니다.
+
+## 모드 소개
 
 평소처럼 스카이림을 하고 저장만 하면, 그동안의 모험을 AI가 장편 소설로 엮어 주는 Skyrim SE/AE용 SKSE 모드입니다. 완성된 장은 게임 안에서 책으로 읽습니다.
 
@@ -34,7 +46,7 @@
 
 ## English (short)
 
-Tullius Novelist is a Skyrim SE/AE SKSE plugin that records your playthrough in fine detail (combat, survival, stealth, trade, quests) along your save lineage, and lets the AI app you already subscribe to (Claude Code, Codex, Antigravity) turn it into a novel through a local MCP tool. Finished chapters are readable in game. Korean first, English next. Stage 1-1 recorder (`0.1.1`) is implemented and observed across 302 runs on AE 1.6.1170. Stage 1-2a (`0.2.0`: journal text, scene data, fast travel, external ModEvent) is complete, including in-game verification; stage 1-2b (damage hook and detailed activity) is next.
+Tullius Novelist is a Skyrim SE/AE SKSE plugin that records your playthrough in fine detail (combat, survival, stealth, trade, quests) along your save lineage, and lets the AI app you already subscribe to (Claude Code, Codex, Antigravity) turn it into a novel through a local MCP tool. Finished chapters are readable in game. Korean first, English next. Stage 1-1 recorder (`0.1.1`) is implemented and observed across 302 runs on AE 1.6.1170. Stage 1-2a (`0.2.0`: journal text, scene data, fast travel, external ModEvent) is complete, including in-game verification. Stage 1-2b (damage hook and detailed activity) is under validation. See [current checks](#1-2b-검증-현황).
 
 ## 라이선스
 
