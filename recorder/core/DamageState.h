@@ -105,6 +105,7 @@ namespace recorder
 		double total{};
 		float minHpAfter;
 		float hpMax;
+		bool partial{}; // Closed before its five seconds passed.
 
 		bool NeedsHealthEffects() const noexcept { return !attacker.has_value(); }
 	};
@@ -134,7 +135,8 @@ namespace recorder
 
 		std::optional<DamageDecision> Evaluate(const Observation& a_observed, const DamageSample& a_sample,
 			double a_bigHitPct, std::optional<Clock::time_point> a_now = {});
-		std::vector<DotSummary> TakeDue(const Observation& a_observed, Clock::time_point a_now);
+		// a_all also closes windows that are still open, so a save or a load does not lose their ticks.
+		std::vector<DotSummary> TakeDue(const Observation& a_observed, Clock::time_point a_now, bool a_all = false);
 		std::uint64_t CrisisRevision() const noexcept { return _crisisRevision.load(std::memory_order_acquire); }
 		void Recover(const Observation& a_observed, std::uint64_t a_revision, float a_health, float a_max);
 
@@ -161,6 +163,19 @@ namespace recorder
 		};
 
 		using DotKey = std::tuple<std::uint32_t, std::optional<std::uint32_t>, std::uintptr_t>;
+
+		// One run of closely spaced ticks of similar size. A blow during a breath attack starts its own.
+		struct DamageStream
+		{
+			DotKey key;
+			Clock::time_point first;
+			Clock::time_point last;
+			float reported;
+			bool big; // Ticks that reach BigHitPct never join a stream of smaller ones.
+		};
+
+		static DotKey KeyOf(const DamageSample& a_sample);
+		bool ContinuesStream(const DamageSample& a_sample, bool a_big, Clock::time_point a_now);
 		void NoteDot(const DamageSample& a_sample, Clock::time_point a_now);
 
 		static_assert(std::atomic<const void*>::is_always_lock_free);
@@ -168,6 +183,7 @@ namespace recorder
 		std::mutex _mutex;
 		std::uint64_t _epoch{};
 		std::unordered_map<std::uint32_t, float> _previousHp;
+		std::vector<DamageStream> _streams;
 		std::map<DotKey, DotWindow> _dots;
 		std::vector<DotSummary> _completed;
 		std::array<bool, 3> _crisis{};

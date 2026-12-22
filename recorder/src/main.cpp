@@ -332,6 +332,7 @@ namespace recorder::plugin
 					}
 					break;
 				case Message::kPreLoadGame:
+					damage::Flush(*recorder);
 					Transition(*recorder, [&] { recorder->PreLoad(); });
 					break;
 				case Message::kPostLoadGame: {
@@ -347,6 +348,7 @@ namespace recorder::plugin
 					damage::InstallOnce(recorder->Hooks(), g_startupLog, Log);
 					break;
 				case Message::kSaveGame: {
+					damage::Flush(*recorder);
 					const auto* bytes = static_cast<const char*>(a_message->data);
 					recorder->SaveName(bytes ? std::string_view(bytes, ::strnlen(bytes, a_message->dataLen)) :
 						std::string_view{});

@@ -1,12 +1,15 @@
 #include "../src/DamageHook.h"
 
+#include <algorithm>
+#include <cmath>
+#include <format>
 #include <iostream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <thread>
 
 #if TN_MENU_TRACE
-#include <format>
 #include <fstream>
 #include <Windows.h>
 #endif
@@ -367,14 +370,207 @@ namespace
 			"five-second rollover, signed sum and minimum health\n";
 	}
 
+	// Breath attacks and flame hazards call the hook every frame, often with more than 0.5 damage.
+	void DamageStreams()
+	{
+		using Milliseconds = std::chrono::duration<double, std::milli>;
+		const Observation observed{ .active = true };
+		constexpr float maxHealth = 280;
+		static constexpr std::uint32_t source = 10;
+		constexpr std::uint32_t bystander = 20;
+		const auto at = [](Milliseconds a_offset) {
+			return Clock::time_point{ 1s } + std::chrono::duration_cast<Clock::duration>(a_offset);
+		};
+		const auto evaluate = [&](DamageState& a_state, float a_damage, Milliseconds a_offset,
+			std::optional<std::uint32_t> a_attacker = source, double a_pct = 0.25) {
+			return *a_state.Evaluate(observed, { .target = 1, .reported = -a_damage, .hpAfter = 200, .hpMax = maxHealth,
+				.player = false, .targetSide = true, .attacker = a_attacker }, a_pct, at(a_offset));
+		};
+		const auto rows = [&](float a_damage, double a_interval, unsigned a_count) {
+			DamageState state;
+			unsigned kept = 0;
+			for (unsigned i = 0; i < a_count; ++i) {
+				kept += !evaluate(state, a_damage, Milliseconds(i * a_interval)).dot;
+			}
+			std::uint64_t folded = 0;
+			for (const auto& summary : state.TakeDue(observed, at(1h))) {
+				folded += summary.ticks;
+			}
+			Require(kept + folded == a_count, "a tick was lost or counted in both damage and damage.dot");
+			return kept;
+		};
+		// Shapes taken from recorded play: a flame hazard, dragon breath at 60 and 30 FPS, and rapid weapon hits.
+		const std::array recorded{ rows(0.59f, 16.5, 6000), rows(2.1f, 16.5, 300), rows(1.0f, 33.4, 150),
+			rows(16.3125f, 98, 50) };
+		if (recorded != std::array{ 7u, 7u, 3u, 50u }) {
+			throw std::runtime_error(std::format("damage rows left by recorded shapes: hazard {}/6000, breath {}/300 and {}/150, "
+				"rapid hits {}/50 (expected 7, 7, 3, 50)", recorded[0], recorded[1], recorded[2], recorded[3]));
+		}
+		Require(rows(5, 18, 6) == 6 && rows(5, 80, 100) == 100, "a short burst or separate hits were folded");
+
+		std::uint64_t ticks = 0;
+		for (unsigned seed = 0; seed < 500; ++seed) {
+			std::mt19937 random(seed);
+			const auto uniform = [&](double a_low, double a_high) {
+				return std::uniform_real_distribution(a_low, a_high)(random);
+			};
+			struct Hit
+			{
+				double at;
+				float damage;
+				std::uint32_t attacker;
+				bool stream;
+			};
+			std::vector<Hit> hits;
+			const double interval = uniform(6, 60);
+			const double size = uniform(0.3, 6);
+			const double length = uniform(300, 7000);
+			for (double time = 0; time < length; time += interval * uniform(0.8, 1.2)) {
+				hits.push_back({ time, static_cast<float>(size * uniform(0.75, 1.4)), source, true });
+			}
+			for (double time = uniform(0, 400); time < length; time += uniform(250, 1500)) {
+				hits.push_back({ time, static_cast<float>(uniform(20, 250)), source, false });
+			}
+			for (double time = uniform(0, 400); time < length; time += uniform(80, 900)) {
+				hits.push_back({ time, static_cast<float>(uniform(0.6, 90)), bystander, false });
+			}
+			std::ranges::stable_sort(hits, {}, &Hit::at);
+
+			DamageState state;
+			std::uint64_t kept = 0;
+			std::uint64_t folded = 0;
+			double keptTotal = 0;
+			double foldedTotal = 0;
+			double expectedTotal = 0;
+			const auto collect = [&](Milliseconds a_offset) {
+				for (const auto& summary : state.TakeDue(observed, at(a_offset))) {
+					folded += summary.ticks;
+					foldedTotal += summary.total;
+				}
+			};
+			for (const auto& hit : hits) {
+				collect(Milliseconds(hit.at));
+				const auto decision = evaluate(state, hit.damage, Milliseconds(hit.at), hit.attacker);
+				expectedTotal -= static_cast<double>(hit.damage);
+				if (!decision.dot) {
+					++kept;
+					keptTotal -= static_cast<double>(hit.damage);
+				}
+				Require(hit.stream || !decision.dot, "a separate hit was folded into another source's or its own stream");
+				Require(hit.stream || decision.bigHit == (hit.damage / maxHealth >= 0.25f), "a hit during a stream lost bigHit");
+				Require(!hit.stream || hit.at < 101 || decision.dot, "an established stream left a damage row");
+			}
+			collect(1h);
+			Require(kept + folded == hits.size() && std::abs(keptTotal + foldedTotal - expectedTotal) < 1e-6,
+				"damage rows and summaries do not add up to the damage taken");
+			ticks += folded;
+		}
+
+		// Two streams from one attacker whose sizes overlap, and heavy blows less than twice their size.
+		const auto left = [&](bool a_other) {
+			DamageState state;
+			unsigned kept = 0;
+			for (unsigned i = 0; i < 2000; ++i) {
+				if (a_other) {
+					evaluate(state, 0.4f, Milliseconds(i * 50));
+				}
+				kept += !evaluate(state, i % 2 ? 0.75f : 1.25f, Milliseconds(i * 50 + 1)).dot;
+			}
+			return kept;
+		};
+		const auto alone = left(false);
+		const auto crowded = left(true);
+		std::uint64_t mostLeft = 0;
+		std::uint64_t blows = 0;
+		std::uint64_t lostBlows = 0;
+		for (unsigned seed = 0; seed < 500; ++seed) {
+			std::mt19937 random(seed);
+			const auto uniform = [&](double a_low, double a_high) {
+				return std::uniform_real_distribution(a_low, a_high)(random);
+			};
+			const double interval = uniform(6, 55);
+			const double size = uniform(8, 60);
+			const double other = size * uniform(0.25, 1);
+			double blow = uniform(0, 400);
+			DamageState state;
+			std::uint64_t kept = 0;
+			for (double time = 0; time < 4000; time += interval * uniform(0.8, 1.2)) {
+				if (time >= blow) {
+					const auto decision = evaluate(state, static_cast<float>(uniform(70, 110)), Milliseconds(time));
+					++blows;
+					lostBlows += decision.dot || !decision.bigHit;
+					blow = time + uniform(150, 1500);
+				}
+				for (const double tick : { size, other }) {
+					const auto decision = evaluate(state, static_cast<float>(tick * uniform(0.87, 1.15)), Milliseconds(time + 0.5));
+					Require(!decision.bigHit, "a stream tick below BigHitPct became bigHit");
+					kept += time > 400 && !decision.dot;
+				}
+			}
+			mostLeft = std::max(mostLeft, kept);
+		}
+		if (alone > 3 || crowded > 6 || mostLeft > 12 || lostBlows != 0) {
+			throw std::runtime_error(std::format("overlapping streams: {} rows alone and {} beside a smaller stream of 2000 ticks, "
+				"at most {} rows left in 3.6 s, {} of {} bigHit blows folded", alone, crowded, mostLeft, lostBlows, blows));
+		}
+
+		DamageState state;
+		for (unsigned i = 0; i < 10; ++i) {
+			evaluate(state, 0.45f, Milliseconds(i * 16));
+		}
+		Require(evaluate(state, 0.55f, 160ms).dot, "a stream restarted when its ticks grew past 0.5");
+		Require(evaluate(state, 0.55f, 235ms).dot && !evaluate(state, 0.55f, 311ms).dot, "wrong stream gap boundary");
+		for (unsigned i = 0; i < 20; ++i) {
+			const bool settled = i * 16 >= 100;
+			const auto breath = evaluate(state, 2.1f, Milliseconds(500 + i * 16));
+			const auto hazard = evaluate(state, 0.59f, Milliseconds(500 + i * 16));
+			Require(breath.dot == settled && hazard.dot == settled, "two streams from one attacker hid each other");
+		}
+		for (unsigned i = 0; i < 20; ++i) {
+			const auto low = evaluate(state, 4, Milliseconds(1000 + i * 16), source, 0.01);
+			Require(low.dot == (i * 16 >= 100) && low.bigHit != low.dot, "a low BigHitPct promoted every tick of a stream");
+			const auto notice = *state.Evaluate(observed, { .target = 2, .reported = -50, .hpAfter = 100, .hpMax = 100,
+				.player = false, .targetSide = true }, 0.25, at(Milliseconds(1000 + i * 16)));
+			Require(notice.ignored && !notice.dot, "repeated full-health notices were counted as damage");
+		}
+		std::cout << "U1 A damage streams: recorded hazard 6000 ticks -> " << recorded[0] << " rows, breath 300 -> "
+			<< recorded[1] << ", rapid hits 50 -> " << recorded[3] << "; 500 random streams folded " << ticks
+			<< " ticks with separate hits, bigHit and totals intact\n"
+			"U1 A overlapping streams: " << crowded << " rows of 2000 ticks beside a smaller stream (" << alone <<
+			" alone), at most " << mostLeft << " rows left in 3.6 s, all " << blows << " bigHit blows kept\n";
+	}
+
+	void DamageFlush()
+	{
+		DamageState state;
+		const Observation observed{ .active = true };
+		constexpr Clock::time_point start{ 1s };
+		const auto tick = [&](Clock::duration a_offset) {
+			return state.Evaluate(observed, { .target = 1, .reported = -2, .hpAfter = 90, .hpMax = 100, .player = true,
+				.targetSide = true, .attacker = 2 }, 0.25, start + a_offset)->dot;
+		};
+		// A save during a stream must include every tick so far, and the stream must go on afterwards.
+		Require(!tick(0ms) && !tick(50ms) && tick(100ms), "could not start a stream");
+		Require(state.TakeDue(observed, start + 150ms).empty(), "an open window ended without a save");
+		const auto saved = state.TakeDue(observed, start + 150ms, true);
+		Require(saved.size() == 1 && saved[0].ticks == 1 && saved[0].total == -2 && saved[0].partial,
+			"a save lost the open window or did not mark it partial");
+		Require(state.TakeDue(observed, start + 150ms, true).empty(), "a second save repeated a window");
+		Require(tick(150ms) && tick(200ms), "a save ended the stream");
+		const auto next = state.TakeDue(observed, start + 5150ms, true);
+		Require(next.size() == 1 && next[0].ticks == 2 && !next[0].partial, "a complete window was marked partial");
+		std::cout << "U1 F damage flush: a save closes open windows once, marks them partial and keeps the stream\n";
+	}
+
 	void DamageEvaluation()
 	{
 		DamageState state;
 		const Observation observed{ .active = true };
+		Clock::time_point now{ 1s };
 		const auto sample = [&](float a_damage, float a_health, bool a_noAttacker, double a_pct = 0.25, float a_max = 100) {
 			const DamageSample hit{ .target = 1, .reported = a_damage, .hpAfter = a_health, .hpMax = a_max,
 				.player = true, .targetSide = true, .attacker = a_noAttacker ? std::nullopt : std::optional(2u) };
-			return *state.Evaluate(observed, hit, a_pct);
+			return *state.Evaluate(observed, hit, a_pct, now += 1s);
 		};
 		const auto ignored = sample(-100, 100, true);
 		Require(ignored.ignored && !ignored.bigHit && ignored.crisisBands == std::array{ 0u, 0u, 0u },
@@ -569,6 +765,8 @@ namespace
 			.player = false, .targetSide = true, .attacker = 3 };
 		constexpr DamageSample max{ .target = 2, .reported = -100, .hpAfter = 100, .hpMax = 100,
 			.player = false, .targetSide = true };
+		constexpr DamageSample stream{ .target = 4, .reported = -1, .hpAfter = 50, .hpMax = 100,
+			.player = false, .targetSide = true, .attacker = 5 };
 		const std::array<const void*, 1> teammates{ &max };
 		const Clock::time_point start{ 1s };
 
@@ -580,6 +778,9 @@ namespace
 				"could not seed damage crisis");
 			state.Evaluate(observed, dot, 0.25, start + 5s);
 			state.Evaluate(observed, high, 0.25);
+			state.Evaluate(observed, stream, 0.25, start);
+			state.Evaluate(observed, stream, 0.25, start + 50ms);
+			Require(state.Evaluate(observed, stream, 0.25, start + 100ms)->dot, "could not seed a damage stream");
 			Require(state.TeammateSides(&max, nullptr).target, "could not seed teammate snapshot");
 			return observed;
 		};
@@ -590,6 +791,7 @@ namespace
 			Require(!state.TeammateSides(&max, nullptr).Relevant(), "lifecycle kept or republished an old teammate");
 			Require(!state.Evaluate(a_stale, dot, 0.25, start) && state.TakeDue(current, start + 10s).empty(),
 				"lifecycle retained or restored old DoT");
+			Require(!state.Evaluate(current, stream, 0.25, start + 150ms)->dot, "lifecycle retained a damage stream");
 			Require(state.Evaluate(current, max, 0.25)->ignored, "lifecycle retained previous health");
 			Require(state.Evaluate(current, dot, 0.25, start)->crisisBands == std::array{ 50u, 25u, 10u },
 				"lifecycle retained crisis bands");
@@ -713,6 +915,8 @@ void TestDamage(const std::filesystem::path& a_root)
 	DamageStageTrace(a_root.parent_path());
 #endif
 	DamageWindows();
+	DamageStreams();
+	DamageFlush();
 	DotHealthEffects();
 	DamageEvaluation();
 	DamageInvalidNumbers();

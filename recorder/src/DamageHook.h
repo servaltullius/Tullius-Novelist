@@ -25,6 +25,8 @@ namespace recorder::plugin::damage
 	DamageState& State() noexcept;
 	void InstallOnce(const HookSettings& a_hooks, const std::filesystem::path& a_log,
 		void (*a_writeLog)(const std::filesystem::path&, std::string_view));
+	// Call on the main thread before a save or a load, while the current run still accepts events.
+	void Flush(Recorder& a_recorder) noexcept;
 	void Poll(Recorder& a_recorder, RE::PlayerCharacter& a_player, const Observation& a_observed,
 		std::span<const std::uint32_t> a_teammates);
 }

@@ -14,6 +14,10 @@ namespace recorder
 			0.55f, 0.30f, 0.15f
 		};
 		constexpr std::array crisisBands{ 50u, 25u, 10u };
+		// Recorded breath and hazard ticks were at most 68 ms apart. The fastest repeated weapon hits were 98 ms apart.
+		constexpr std::chrono::milliseconds streamGap{ 75 };
+		constexpr std::chrono::milliseconds streamStart{ 100 };
+		constexpr float streamSizeRatio = 2.0f;
 
 		bool HasHealthRatio(float a_health, float a_max)
 		{
@@ -76,6 +80,7 @@ namespace recorder
 			teammate.store(nullptr, std::memory_order_relaxed);
 		}
 		_previousHp.clear();
+		_streams.clear();
 		_dots.clear();
 		_completed.clear();
 		_crisis.fill(false);
@@ -92,12 +97,45 @@ namespace recorder
 		return true;
 	}
 
+	DamageState::DotKey DamageState::KeyOf(const DamageSample& a_sample)
+	{
+		return { a_sample.target, a_sample.attacker, a_sample.unverifiedAttacker };
+	}
+
+	bool DamageState::ContinuesStream(const DamageSample& a_sample, bool a_big, Clock::time_point a_now)
+	{
+		std::erase_if(_streams, [&](const DamageStream& a_stream) { return a_now - a_stream.last > streamGap; });
+		const auto key = KeyOf(a_sample);
+		DamageStream* closest = nullptr;
+		float closestRatio = streamSizeRatio;
+		bool established = false;
+		for (auto& stream : _streams) {
+			// Both values are negative.
+			const float ratio = std::max(a_sample.reported / stream.reported, stream.reported / a_sample.reported);
+			if (stream.key != key || stream.big != a_big || ratio > streamSizeRatio) {
+				continue;
+			}
+			// Two streams of similar size can take each other's ticks, so a tick keeps every matching stream alive.
+			stream.last = a_now;
+			established |= a_now - stream.first >= streamStart;
+			if (!closest || ratio < closestRatio) {
+				closest = &stream;
+				closestRatio = ratio;
+			}
+		}
+		if (closest) {
+			closest->reported = a_sample.reported;
+		} else {
+			_streams.push_back({ key, a_now, a_now, a_sample.reported, a_big });
+		}
+		return established;
+	}
+
 	void DamageState::NoteDot(const DamageSample& a_sample, Clock::time_point a_now)
 	{
 		const DotWindow fresh{ a_now + std::chrono::seconds(5),
 			{ a_sample.target, a_sample.attacker, 0, 0.0, a_sample.hpAfter, a_sample.hpMax } };
-		const DotKey key{ a_sample.target, a_sample.attacker, a_sample.unverifiedAttacker };
-		auto [it, inserted] = _dots.try_emplace(key, fresh);
+		auto [it, inserted] = _dots.try_emplace(KeyOf(a_sample), fresh);
 		auto& window = it->second;
 		if (!inserted && a_now >= window.expires) {
 			// Keep the expired window for the poll if the next tick arrives before it.
@@ -124,16 +162,22 @@ namespace recorder
 		DamageDecision decision;
 		const bool healthValid = HasHealthRatio(a_sample.hpAfter, a_sample.hpMax);
 		if (healthValid && std::isfinite(a_sample.reported)) {
-			decision.dot = a_sample.reported > -0.5f && a_sample.reported < 0.0f;
-			if (decision.dot) {
-				NoteDot(a_sample, a_now ? *a_now : Clock::now());
-			} else {
-				if (!a_sample.attacker && !a_sample.unverifiedAttacker && a_sample.hpAfter >= a_sample.hpMax - 0.01f) {
-					const auto previous = _previousHp.find(a_sample.target);
-					decision.ignored = previous == _previousHp.end() || a_sample.hpAfter >= previous->second;
-				}
-				decision.bigHit = !decision.ignored && -static_cast<double>(a_sample.reported) / a_sample.hpMax >= a_bigHitPct;
+			const bool smallTick = a_sample.reported > -0.5f && a_sample.reported < 0.0f;
+			if (!smallTick && !a_sample.attacker && !a_sample.unverifiedAttacker &&
+				a_sample.hpAfter >= a_sample.hpMax - 0.01f) {
+				const auto previous = _previousHp.find(a_sample.target);
+				decision.ignored = previous == _previousHp.end() || a_sample.hpAfter >= previous->second;
 			}
+			const bool big = -static_cast<double>(a_sample.reported) / a_sample.hpMax >= a_bigHitPct;
+			if (a_sample.reported < 0.0f && !decision.ignored) {
+				const auto now = a_now ? *a_now : Clock::now();
+				// Small ticks extend a stream too, so it survives growing past 0.5.
+				decision.dot = ContinuesStream(a_sample, big, now) || smallTick;
+				if (decision.dot) {
+					NoteDot(a_sample, now);
+				}
+			}
+			decision.bigHit = big && !decision.dot && !decision.ignored;
 		}
 		if (a_sample.targetSide && std::isfinite(a_sample.hpAfter)) {
 			_previousHp.insert_or_assign(a_sample.target, a_sample.hpAfter);
@@ -159,7 +203,7 @@ namespace recorder
 		return a_selected < 8 ? HealthEffectSelection::include : HealthEffectSelection::truncate;
 	}
 
-	std::vector<DotSummary> DamageState::TakeDue(const Observation& a_observed, Clock::time_point a_now)
+	std::vector<DotSummary> DamageState::TakeDue(const Observation& a_observed, Clock::time_point a_now, bool a_all)
 	{
 		std::lock_guard lock(_mutex);
 		if (!Use(a_observed)) {
@@ -167,7 +211,9 @@ namespace recorder
 		}
 		auto it = _dots.begin();
 		while (it != _dots.end()) {
-			if (a_now >= it->second.expires) {
+			const bool expired = a_now >= it->second.expires;
+			if (expired || a_all) {
+				it->second.summary.partial = !expired;
 				_completed.push_back(it->second.summary);
 				it = _dots.erase(it);
 			} else {

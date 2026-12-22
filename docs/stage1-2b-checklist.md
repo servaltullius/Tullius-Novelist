@@ -1,6 +1,6 @@
 # 1-2b 기록기 실기 점검표
 
-- 대상: `TulliusNovelist` 0.3.0(브랜치 `stage1/1-2b`, U0~U4 커밋 `3bc968e`). 정식판 DLL을 MO2의 `TulliusNovelist-0.2.0` 모드 폴더에 넣어 쓴다(지휘 세션이 넣고 해시를 적어 둔다).
+- 대상: `TulliusNovelist` 0.3.0(브랜치 `stage1/1-2b`, U0~U4 커밋 `3bc968e`와 2026-12-22 [연속 피해 묶기 수정](stage1-2b-execution.md#u1-수정-연속-피해-묶기-2026-12-22)). 정식판 DLL을 MO2의 `TulliusNovelist-0.2.0` 모드 폴더에 넣어 쓴다(지휘 세션이 넣고 해시를 적어 둔다).
 - 걸리는 시간: 30~45분
 - 목적: [stage1-2-plan.md](stage1-2-plan.md) 6.2절 B2 가운데 devbench로 만들 수 없는 행동(키 입력, 앉기, 실제 거래·범죄)을 한 번에 확인한다. devbench로 확인한 것은 [stage1-2b-execution.md](stage1-2b-execution.md)의 U1~U4 절에 있다.
 - 결과는 `tools/report_stage12b.py`가 항목별로 통과·미관측·이상·판정 불가로 보여 준다(맨 아래 "결과 보기").
