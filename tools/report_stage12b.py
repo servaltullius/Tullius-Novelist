@@ -19,6 +19,10 @@ from report_stage12a import ANOMALY, PASS, UNAVAILABLE, UNSEEN, run_id_arg, sinc
 COMBAT, EFFECTS, ANIM, LIFE, HEALTH = "① 전투·피해", "② 효과", "③ 애니메이션", "④ 생존·생활", "⑤ health.json"
 DOT_WINDOW_MS = 5000
 DOT_TICK_FLOOR = -0.5
+# The recorder folds a stream after 100 ms. The margin covers timing differences in the recorded rows.
+DOT_STREAM_GAP_MS = 75
+DOT_STREAM_SIZE_RATIO = 2
+DOT_STREAM_LIMIT_MS = 250
 PARRY_WINDOW_MS = 50
 STAT_JOIN_MS = 100
 CRISIS_BANDS = (50, 25, 10)
@@ -160,7 +164,8 @@ SCHEMAS = {
                          {"target": nullable_entity, "attacker": nullable_entity,
                           "ticks": lambda value: check_store.number(value, 1), "total": check_store.finite_number,
                           "minHpAfter": check_store.finite_number, "hpMax": check_store.finite_number},
-                         {"healthEffects": health_effects, "healthEffectsTruncated": true_flag}),
+                         {"healthEffects": health_effects, "healthEffectsTruncated": true_flag,
+                          "partial": true_flag}),
     "crisis": Schema(COMBAT, "critical",
                      {"band": enum(*CRISIS_BANDS), "hpAfter": check_store.finite_number,
                       "hpMax": check_store.finite_number, "attacker": nullable_entity}),
@@ -267,8 +272,8 @@ def event_value_errors(kind, data):
             yield "bigHit에는 음의 피해, 유한 체력, 양의 최대 체력이 필요함"
     elif kind == "damage.dot":
         ticks, total, maximum = (data.get(key) for key in ("ticks", "total", "hpMax"))
-        if check_store.number(ticks, 1) and check_store.finite_number(total) and not DOT_TICK_FLOOR * ticks < total < 0:
-            yield "total이 틱당 (-0.5, 0) 피해 범위를 벗어남"
+        if check_store.number(ticks, 1) and check_store.finite_number(total) and total >= 0:
+            yield "total은 음수여야 함"
         if check_store.finite_number(maximum) and maximum <= 0:
             yield "hpMax는 양수여야 함"
         if entity(data.get("attacker")) and "healthEffects" in data:
@@ -524,7 +529,36 @@ def epoch_boundaries(run):
     return sorted(run.trace_boundaries)
 
 
+def unfolded_streams(run):
+    """Find per-frame damage that stayed in damage rows instead of a damage.dot summary."""
+    streams, live = [], defaultdict(list)
+    boundaries = epoch_boundaries(run)
+    for event in run.by_kind["damage"]:
+        reported = event.data["reported"]
+        if (health_ratio(event.data) is None or not check_store.finite_number(reported) or reported >= 0
+                or event.data.get("ignored") or event.data.get("attackerUnverified")):
+            continue
+        # A run transition clears the recorder's streams.
+        source = (bisect_right(boundaries, event.seq), key(event.data, "target"), key(event.data, "attacker"))
+        live[source] = [rows for rows in live[source] if event.ms - rows[-1].ms <= DOT_STREAM_GAP_MS]
+        for rows in live[source]:
+            if 1 / DOT_STREAM_SIZE_RATIO <= reported / rows[-1].data["reported"] <= DOT_STREAM_SIZE_RATIO:
+                rows.append(event)
+                break
+        else:
+            streams.append([event])
+            live[source].append(streams[-1])
+    return [rows[0].ref(rows=len(rows), durationMs=round(rows[-1].ms - rows[0].ms, 3),
+                        reason="프레임마다 이어진 피해가 묶이지 않음")
+            for rows in streams if rows[-1].ms - rows[0].ms >= DOT_STREAM_LIMIT_MS]
+
+
 def dot_windows(runs):
+    unfolded = [evidence for run in runs for evidence in unfolded_streams(run)]
+    if unfolded:
+        rows = sum(evidence["rows"] for evidence in unfolded)
+        return observation(COMBAT, "damage.dot", events_of(runs, "damage"),
+                           f"damage로 남은 연속 피해 {len(unfolded)}개 흐름 {rows}줄", status=ANOMALY, evidence=unfolded)
     events = events_of(runs, "damage.dot")
     comparisons = 0
     uncertain = []
@@ -541,6 +575,8 @@ def dot_windows(runs):
             previous[pair] = event
             if last is None or bisect_right(boundaries, last.seq) != bisect_right(boundaries, event.seq):
                 continue
+            if last.data.get("partial") or event.data.get("partial"):
+                continue  # A save or a load cut the window short.
             comparisons += 1
             distance = event.ms - last.ms
             if distance < DOT_WINDOW_MS:

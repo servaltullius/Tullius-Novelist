@@ -253,6 +253,34 @@ namespace recorder::plugin::damage
 		private:
 			std::size_t _count{};
 		};
+
+		void RecordSummaries(Recorder& a_recorder, const Observation& a_observed, const std::vector<DotSummary>& a_summaries)
+		{
+			for (const auto& summary : a_summaries) {
+				const RE::NiPointer<RE::Actor> actor(RE::TESForm::LookupByID<RE::Actor>(summary.target));
+				const RE::NiPointer<RE::Actor> attacker(
+					summary.attacker ? RE::TESForm::LookupByID<RE::Actor>(*summary.attacker) : nullptr);
+				Object body;
+				body.Raw("target", actor ? Entity(*actor) : std::string("null"))
+					.Raw("attacker", attacker ? Entity(*attacker) : std::string("null"))
+					.Number("ticks", summary.ticks).Number("total", summary.total).Number("minHpAfter", summary.minHpAfter)
+					.Number("hpMax", summary.hpMax);
+				if (summary.partial) {
+					body.Flag("partial", true);
+				}
+				if (summary.NeedsHealthEffects()) {
+					HealthEffectVisitor effects;
+					if (auto* magic = actor ? actor->AsMagicTarget() : nullptr) {
+						magic->VisitEffects(effects);
+					}
+					body.Raw("healthEffects", effects.json += ']');
+					if (effects.truncated) {
+						body.Flag("healthEffectsTruncated", true);
+					}
+				}
+				a_recorder.RecordEvent(a_observed.epoch, { Kind::damageDot, Class::detail, GameDays(), body.Finish() });
+			}
+		}
 	}
 
 	DamageState& State() noexcept
@@ -284,6 +312,17 @@ namespace recorder::plugin::damage
 			live && copyRejected, live, copyRejected));
 	}
 
+	void Flush(Recorder& a_recorder) noexcept
+	{
+		// The caller must still run its own transition when this fails.
+		try {
+			const auto observed = a_recorder.Observe();
+			RecordSummaries(a_recorder, observed, g_state.TakeDue(observed, Clock::now(), true));
+		} catch (...) {
+			CallbackError();
+		}
+	}
+
 	void Poll(Recorder& a_recorder, RE::PlayerCharacter& a_player, const Observation& a_observed,
 		std::span<const std::uint32_t> a_teammates)
 	{
@@ -299,27 +338,7 @@ namespace recorder::plugin::damage
 			}
 		}
 		g_state.Poll(a_recorder, a_observed, std::span(teammates).first(count), [&] {
-			for (const auto& summary : g_state.TakeDue(a_observed, Clock::now())) {
-				const RE::NiPointer<RE::Actor> actor(RE::TESForm::LookupByID<RE::Actor>(summary.target));
-				const RE::NiPointer<RE::Actor> attacker(
-					summary.attacker ? RE::TESForm::LookupByID<RE::Actor>(*summary.attacker) : nullptr);
-				Object body;
-				body.Raw("target", actor ? Entity(*actor) : std::string("null"))
-					.Raw("attacker", attacker ? Entity(*attacker) : std::string("null"))
-					.Number("ticks", summary.ticks).Number("total", summary.total).Number("minHpAfter", summary.minHpAfter)
-					.Number("hpMax", summary.hpMax);
-				if (summary.NeedsHealthEffects()) {
-					HealthEffectVisitor effects;
-					if (auto* magic = actor ? actor->AsMagicTarget() : nullptr) {
-						magic->VisitEffects(effects);
-					}
-					body.Raw("healthEffects", effects.json += ']');
-					if (effects.truncated) {
-						body.Flag("healthEffectsTruncated", true);
-					}
-				}
-				a_recorder.RecordEvent(a_observed.epoch, { Kind::damageDot, Class::detail, GameDays(), body.Finish() });
-			}
+			RecordSummaries(a_recorder, a_observed, g_state.TakeDue(a_observed, Clock::now()));
 		});
 	}
 }

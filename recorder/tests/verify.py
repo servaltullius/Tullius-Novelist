@@ -1401,6 +1401,29 @@ def stage12b_report(output):
     case("r04-delayed-poll", [dict(dot_row, ms=5500), dict(dot_row, ms=10025)], {"damage.dot": "판정 불가"},
          evidence={"damage.dot": {"previousSeq": 1, "seq": 2, "intervalMs": 4525}})
     case("r04-poll-margin", [dict(dot_row, ms=3000), dict(dot_row, ms=7750)], {"damage.dot": "판정 불가"})
+    cut = dict(dot_row, ms=4200, d=dict(dot, partial=True))
+    case("r04-cut-by-save", [dict(dot_row, ms=3000), cut, dict(dot_row, ms=6100)], {"damage.dot": "미관측"})
+    case("r04-partial-false", [dict(cut, d=dict(dot, partial=False))], {"damage.dot": "이상"}, code=1)
+    breath = dict(dot_row, d=dict(dot, ticks=290, total=-609.0))
+    case("r04-large-ticks", [dict(breath, ms=3000), dict(breath, ms=8250)], {"damage.dot": "통과"})
+    case("r04-positive-total", [dict(breath, d=dict(dot, total=1.2))], {"damage.dot": "이상"}, code=1)
+
+    def ticks(count, interval, **fields):
+        return [row(hit_seq, ms=3000 + index * interval, c="detail",
+                    d={"target": player, "attacker": enemy, "reported": -2.1, "hpAfter": 90, "hpMax": 100, **fields})
+                for index in range(count)]
+
+    case("r04-stream-start", ticks(7, 16.5), {"damage.dot": "미관측"})
+    case("r04-separate-hits", ticks(20, 98), {"damage.dot": "미관측"})
+    case("r04-stream-left", ticks(40, 16.5), {"damage.dot": "이상"}, code=1,
+         evidence={"damage.dot": {"seq": 1, "rows": 40, "durationMs": 643.5}})
+    # The load call in failed-load.jsonl is at 1700 ms on the recorder's clock.
+    around_load = [dict(tick, ms=start + index * 20)
+                   for start in (1550, 1710) for index, tick in enumerate(ticks(8, 0))]
+    case("r04-stream-across-load", [rows[0], *around_load], {"damage.dot": "이상"}, code=1,
+         evidence={"damage.dot": {"rows": 16, "durationMs": 300}})
+    case("r04-streams-split-by-load", [rows[0], *around_load], {"damage.dot": "미관측"},
+         options=("--log", log, "--trace", load_trace))
 
     # 5. Both a complete interval and continuous state are required for a kill join.
     state, kill, close = (row(seq) for seq in (state_seq, kill_seq, kill_seq + 1))
