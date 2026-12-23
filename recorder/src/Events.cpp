@@ -403,6 +403,9 @@ namespace recorder::plugin
 
 		std::mutex g_combatMutex;
 		auto& g_combat = *new combat::State;
+		// 98% of the hit and effect bodies in the V2 fights fit. The queue charges the capacity, so a
+		// larger reserve would drop events sooner than growing the body does.
+		constexpr std::size_t kCombatBodyBytes = 240;
 		auto& g_parryDetails = *new std::unordered_map<RE::FormID, combat::ParryDetails>;
 
 		combat::Participants CombatCandidates(const void* a_first, const void* a_second = nullptr)
@@ -489,7 +492,7 @@ namespace recorder::plugin
 			}
 			using Flag = RE::TESHitEvent::Flag;
 			const auto* projectile = e.projectile ? RE::TESForm::LookupByID(e.projectile) : nullptr;
-			Object body;
+			Object body(kCombatBodyBytes);
 			body.Form("target", target, e.target.get()).Form("cause", cause, e.cause.get())
 				.FormId("source", e.source, source).FormId("projectile", e.projectile, projectile)
 				.Flag("power", e.flags.any(Flag::kPowerAttack)).Flag("sneak", e.flags.any(Flag::kSneakAttack))
@@ -694,7 +697,7 @@ namespace recorder::plugin
 					return;
 				}
 			}
-			Object body;
+			Object body(kCombatBodyBytes);
 			body.Form("target", forms->first, e.target.get()).Form("caster", forms->second, e.caster.get())
 				.Form("effect", effect).Text("classification", classification);
 			Emit(a_recorder, observed, Kind::effect, Class::detail, std::move(body));
