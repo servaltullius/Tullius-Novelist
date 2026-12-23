@@ -142,6 +142,27 @@ function Find-ModFile([string[]] $Mods, [string] $RelativePath) {
     return $copies[0]
 }
 
+# MO2 lists every plugin in loadorder.txt, and in plugins.txt the inactive ones without a leading *.
+# SKSE writes the plugins a save was made with at the start of its .skse file.
+function Get-MissingPlugins([string] $CoSave, [string[]] $PluginLines) {
+    $loadOrder = Get-Content -LiteralPath (Join-Path $profilePath 'loadorder.txt') -Encoding utf8
+    $loaded = [Collections.Generic.HashSet[string]]::new([string[]] $loadOrder, [StringComparer]::OrdinalIgnoreCase)
+    $loaded.ExceptWith([string[]] @($PluginLines | Where-Object { !$_.StartsWith('*') }))
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($CoSave))
+    try {
+        $null = $reader.ReadBytes(32)
+        if ([Text.Encoding]::ASCII.GetString($reader.ReadBytes(4)) -cne 'NGLP') {
+            throw "플러그인 목록이 없는 파일입니다 — $CoSave"
+        }
+        $null = $reader.ReadBytes(8)
+        for ($count = $reader.ReadUInt16(); $count -gt 0; --$count) {
+            if ($reader.ReadByte() -eq 0xFE) { $null = $reader.ReadUInt16() }
+            $name = [Text.Encoding]::UTF8.GetString($reader.ReadBytes($reader.ReadUInt16()))
+            if (!$loaded.Contains($name)) { $name }
+        }
+    } finally { $reader.Dispose() }
+}
+
 function Get-RootLogs {
     if ($RootBuilderLog) {
         Get-Item -LiteralPath $RootBuilderLog -ErrorAction SilentlyContinue
@@ -249,6 +270,15 @@ function Assert-Preflight([hashtable] $Slots) {
         if ($inputs.Count -ne 1) { throw "입력 세이브를 찾을 수 없습니다 — $($Slots.Input).ess" }
         $inputFile = $inputs[0].FullName
         $Slots.Input = $inputs[0].BaseName
+        # The DLL loads the save even without these plugins, so name them here.
+        try {
+            $missing = @(Get-MissingPlugins ([IO.Path]::ChangeExtension($inputFile, '.skse')) $activePlugins)
+            if ($missing.Count) {
+                Write-Host "주의 · 입력 세이브에 있던 플러그인 $($missing.Count)개가 지금 켜져 있지 않아 빠진 채로 불러옵니다 — $($missing -join ', ')"
+            }
+        } catch {
+            Write-Host "주의 · 입력 세이브의 플러그인을 대조하지 못했습니다 — $($_.Exception.Message)"
+        }
     }
     return $inputFile
 }
