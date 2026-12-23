@@ -16,6 +16,7 @@
 #include <iostream>
 #include <latch>
 #include <limits>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <syncstream>
@@ -1933,19 +1934,20 @@ namespace
 
 	void EntityCacheIdentityAndBytes()
 	{
-		EntityCache<1> cache;
+		const auto now = Clock::now();
+		EntityCache<1> cache(now);
 		int player, base, otherBase, otherForm;
 		const char firstName[] = "한\"글\\\n";
 		const char sameNameAtNewAddress[] = "한\"글\\\n";
 		EntityIdentity identity{ &player, 20, 3, &base, firstName, EntityCacheGeneration() };
 		unsigned builds = 0;
 		const auto get = [&](std::string_view a_key) {
-			if (const auto* json = cache.Find(identity)) {
-				return *json;
+			std::string json;
+			if (!cache.Append(identity, now, json)) {
+				++builds;
+				json = FormatEntity(a_key, identity.name);
+				cache.Store(identity, now, identity.name, json, true, false);
 			}
-			++builds;
-			auto json = FormatEntity(a_key, identity.name);
-			cache.Store(identity, json, true, false);
 			return json;
 		};
 
@@ -1968,16 +1970,18 @@ namespace
 		const auto previous = identity;
 		identity.form = &otherForm;
 		get(newActorKey);
-		Require(builds == 6 && !cache.Find(previous) && cache.Find(identity),
-			"entity cache retained an evicted form or matched two form addresses");
+		std::string json = "{";
+		Require(builds == 6 && !cache.Append(previous, now, json) && json == "{" && cache.Append(identity, now, json) &&
+			json == "{" + get(newActorKey),
+			"entity cache retained an evicted form, matched two form addresses or did not append to the body");
 		std::cout << "entity cache: identical JSON on hits, miss for changed base FormID at same address, bounded eviction\n";
 	}
 
 	void EntityCacheExpiry(const std::filesystem::path& a_root)
 	{
-		const auto started = Clock::now();
-		EntityCachePoll poll(started);
-		EntityCache<1> cache;
+		EntityCachePoll poll;
+		const auto now = Clock::now();
+		EntityCache<1> cache(now);
 		int player;
 		char name[] = "Alice";
 		EntityIdentity identity{ .form = &player, .formId = 20, .name = name };
@@ -1985,29 +1989,27 @@ namespace
 		const auto verifyExpiry = [&](auto a_action, const char* a_failure) {
 			identity.generation = EntityCacheGeneration();
 			const auto previous = FormatEntity("player", name);
-			cache.Store(identity, previous, true, false);
-			const auto* cached = cache.Find(identity);
-			Require(cached && *cached == previous, "could not prime the entity cache");
+			cache.Store(identity, now, name, previous, true, false);
+			std::string cached;
+			Require(cache.Append(identity, now, cached) && cached == previous, "could not prime the entity cache");
 			a_action();
 			identity.generation = EntityCacheGeneration();
-			Require(!cache.Find(identity), a_failure);
+			Require(!cache.Append(identity, now, cached), a_failure);
 		};
 		const auto generation = EntityCacheGeneration();
-		poll.ExpirePeriodically(started + 29999ms);
 		poll.ObservePlayerName(name, name);
-		Require(EntityCacheGeneration() == generation, "cache generation changed before 30 s or for an unchanged name");
-		verifyExpiry([&] { poll.ExpirePeriodically(started + 30s); }, "entity cache did not expire at 30 s");
+		Require(EntityCacheGeneration() == generation, "cache generation changed for an unchanged name");
 		verifyExpiry([&] {
 			std::copy_n("Sofia", sizeof(name), name);
 			poll.ObservePlayerName(name, name);
 		}, "entity cache kept the old name at a reused address");
-		cache.Store(identity, FormatEntity("player", name), true, false);
-		const auto* cached = cache.Find(identity);
-		Require(cached && *cached == R"({"key":"player","name":"Sofia"})", "entity cache did not accept the new name");
+		cache.Store(identity, now, name, FormatEntity("player", name), true, false);
+		std::string renamed;
+		Require(cache.Append(identity, now, renamed) && renamed == R"({"key":"player","name":"Sofia"})",
+			"entity cache did not accept the new name");
 		const char movedName[] = "Sofia";
 		verifyExpiry([&] { poll.ObservePlayerName(movedName, movedName); },
 			"player name sampling missed a changed pointer with the same text");
-		verifyExpiry([&] { poll.ExpirePeriodically(started + 60s); }, "entity cache did not expire again at 60 s");
 
 		Recorder recorder({ .root = a_root, .runtime = "test" });
 		verifyExpiry([&] { recorder.NewGame(); }, "new game did not expire the entity cache");
@@ -2019,24 +2021,243 @@ namespace
 		verifyExpiry([&] {
 			Require(recorder.World(recorder.Observe().epoch, false, false), "entity cache test could not start a coc run");
 		}, "coc did not expire the entity cache");
-		std::cout << "entity cache generation: 30 s expiry repeats, same-address rename and pointer change expire immediately, "
+		std::cout << "entity cache generation: same-address rename and pointer change expire immediately, "
 			"new game, PreLoad, failed/successful load, Revert and coc expire\n";
+	}
+
+	// The cache compares form addresses and never reads them, so fixed ones keep the slots the same on every run.
+	const void* FakeForm(std::size_t a_index)
+	{
+		return reinterpret_cast<const void*>(0x10000 + a_index * 0x20);
+	}
+
+	void EntityCacheNameRecheck()
+	{
+		constexpr std::size_t capacity = 64;
+		const auto started = Clock::now();
+		EntityCache<capacity> cache(started);
+		std::array<std::string, 8> names;
+		std::vector<EntityIdentity> identities;
+		for (std::size_t i = 0; i < names.size(); ++i) {
+			names[i] = std::format("Name{}", i);
+			identities.push_back({ .form = FakeForm(i), .formId = static_cast<std::uint32_t>(i + 1),
+				.name = names[i].c_str(), .generation = EntityCacheGeneration() });
+			cache.Store(identities[i], started, names[i], FormatEntity(std::to_string(i), names[i]), true, false);
+		}
+		unsigned reads = 0;
+		const char* unreadable = nullptr;
+		const auto read = [&](const char* a_name) -> std::optional<std::string> {
+			++reads;
+			return a_name == unreadable ? std::nullopt : std::optional<std::string>(a_name);
+		};
+		auto now = started;
+		const auto cached = [&](std::size_t a_index) {
+			std::string json;
+			return cache.Append(identities[a_index], now, json) && json == FormatEntity(std::to_string(a_index), names[a_index]);
+		};
+		for (std::size_t i = 0; i < names.size(); ++i) {
+			Require(cached(i), "entity name recheck test lost an entry to a slot collision");
+		}
+
+		// The worker wakes every 250 ms. Unchanged names stay cached however many periods pass.
+		const auto run = [&](Clock::duration a_time) {
+			for (const auto end = now + a_time; now < end;) {
+				now += 250ms;
+				cache.RecheckNames(now, read);
+			}
+		};
+		run(cache.recheckPeriod);
+		Require(reads == names.size(), "one period has to read every cached name exactly once");
+		run(100s);
+		for (std::size_t i = 0; i < names.size(); ++i) {
+			Require(cached(i), "an unchanged entity left the cache after the recheck period");
+		}
+
+		// Same address, same length, new bytes: the old JSON may stay for one period at most.
+		names[3][0] = 'G';
+		unreadable = names[5].c_str();
+		run(cache.recheckPeriod);
+		std::string json;
+		Require(!cache.Append(identities[3], now, json), "a name changed in place kept the old JSON for a whole period");
+		Require(!cache.Append(identities[5], now, json), "an unreadable name kept its cached JSON");
+		Require(cached(0) && cached(7), "the recheck dropped an entity whose name did not change");
+		cache.Store(identities[3], now, names[3], FormatEntity("3", names[3]), true, false);
+		Require(cached(3), "the entity cache did not accept the renamed entity");
+
+		// A long stall costs one pass over the table. A load during the pass stops the reads.
+		reads = 0;
+		now += 10min;
+		Require(!cached(0), "a hit used a name that was last read 10 minutes ago");
+		cache.RecheckNames(now, read);
+		Require(reads == names.size() - 1, "a stalled worker has to read each cached name once");
+		Require(cached(0), "the recheck did not renew an unchanged name after a stall");
+		reads = 0;
+		now += 10min;
+		cache.RecheckNames(now, [&](const char* a_name) {
+			InvalidateEntityCache();
+			return read(a_name);
+		});
+		Require(reads == 1, "the recheck kept reading names of a generation that expired during the pass");
+		reads = 0;
+		run(cache.recheckPeriod);
+		Require(reads == 0, "the recheck read names of an expired generation");
+		std::cout << "entity name recheck: unchanged names stay cached for 120 s, a rename in place or an unreadable name "
+			"drops within one pass, one pass after a stall, a load stops the pass\n";
+	}
+
+	// Rename at random times under a worker that is late by random amounts. However late it is, a
+	// lookup must never return a name that was replaced more than 30 s ago.
+	void EntityCacheNameAge()
+	{
+		std::mt19937 random(20261223);
+		const auto milliseconds = [&](int a_low, int a_high) {
+			return std::chrono::milliseconds(std::uniform_int_distribution(a_low, a_high)(random));
+		};
+		std::size_t stale = 0;
+		for (unsigned round = 0; round < 200; ++round) {
+			const auto started = Clock::now();
+			EntityCache<64> cache(started);
+			char name[] = "Name0";
+			const EntityIdentity identity{ .form = FakeForm(round % 64), .formId = 1, .name = name,
+				.generation = EntityCacheGeneration() };
+			const auto stalls = round % 2 == 1;
+			auto now = started;
+			auto wake = started;
+			auto rename = started + milliseconds(1, 60'000);
+			auto renamed = started;
+			std::string previous;
+			unsigned builds = 0;
+			for (const auto end = started + 5min; now < end; now += milliseconds(1, 400)) {
+				if (now >= rename) {
+					previous = FormatEntity("key", name);
+					++name[4];
+					renamed = now;
+					rename = now + (stalls ? milliseconds(31'000, 90'000) : 10min);
+				}
+				if (now >= wake) {
+					cache.RecheckNames(now, [](const char* a_name) { return std::optional<std::string>(a_name); });
+					wake = now + (stalls && random() % 40 == 0 ? milliseconds(5'000, 60'000) : milliseconds(250, 1'500));
+				}
+				std::string json;
+				if (!cache.Append(identity, now, json)) {
+					++builds;
+					cache.Store(identity, now, name, FormatEntity("key", name), true, false);
+				} else if (json == previous) {
+					++stale;
+					Require(now - renamed <= 30s, "a name changed in place was still returned after 30 s");
+				} else {
+					Require(json == FormatEntity("key", name), "the entity cache returned a name the form never had");
+				}
+			}
+			Require(stalls || builds <= 2, "a worker that is at most 1.5 s late let an unchanged name expire");
+		}
+		Require(stale > 0, "the name age test never saw a replaced name");
+		std::cout << "entity name age: 200 random runs, replaced names returned for at most 30 s even while the worker stalls\n";
+	}
+
+	void EntityCacheLateStore()
+	{
+		const auto started = Clock::now();
+		EntityCache<1> cache(started);
+		char name[] = "Alice";
+		const EntityIdentity identity{ .form = FakeForm(0), .formId = 1, .name = name, .generation = EntityCacheGeneration() };
+		const auto oldJson = FormatEntity("key", name);
+		const std::string oldName = name;
+		std::copy_n("Sofia", sizeof(name), name);
+		const auto newJson = FormatEntity("key", name);
+		std::string json;
+
+		// This thread copied "Alice" at the start and stores it after another thread stored "Sofia".
+		cache.Store(identity, started + 1ms, name, newJson, true, false);
+		cache.Store(identity, started, oldName, oldJson, true, false);
+		Require(cache.Append(identity, started + 2ms, json) && json == newJson, "a late store put the old name back");
+
+		// The same store during a recheck: the pass must not judge the entry it did not read.
+		cache.RecheckNames(started + 30s, [&](const char*) {
+			cache.Store(identity, started + 31s, name, newJson, true, false);
+			return std::optional(oldName);
+		});
+		json.clear();
+		Require(cache.Append(identity, started + 60s, json) && json == newJson, "the recheck dropped an entry stored after its read");
+
+		// Without a newer entry the old name is accepted, but only until 30 s after it was copied.
+		InvalidateEntityCache();
+		auto alone = identity;
+		alone.generation = EntityCacheGeneration();
+		cache.Store(alone, started, oldName, oldJson, true, false);
+		Require(cache.Append(alone, started + 30s, json) && !cache.Append(alone, started + 30s + 1ms, json),
+			"the age of a late store was not counted from its copy");
+		std::cout << "entity cache late store: an older copy never replaces a newer name, age counts from the copy\n";
+	}
+
+	void EntityCacheConcurrent()
+	{
+		const auto now = Clock::now();
+		EntityCache<16> cache(now);
+		constexpr std::size_t forms = 64;
+		const std::string name(40, 'n');
+		const auto generation = EntityCacheGeneration();
+		const auto identity = [&](std::size_t a_index) {
+			return EntityIdentity{ .form = FakeForm(a_index), .formId = static_cast<std::uint32_t>(a_index + 1),
+				.name = name.c_str(), .generation = generation };
+		};
+		cache.Store(identity(0), now, name, FormatEntity("0", name), true, false);
+		const auto stored = [&] {
+			std::string json;
+			return cache.Append(identity(0), now, json) && json == FormatEntity("0", name);
+		};
+		bool shared = stored();
+		std::jthread([&] { shared = shared && stored(); }).join();
+		Require(shared, "an entity stored on one thread was built again on another");
+
+		std::atomic_bool wrong{};
+		std::atomic_uint64_t hits{};
+		{
+			std::vector<std::jthread> threads;
+			for (std::size_t t = 0; t < 6; ++t) {
+				threads.emplace_back([&, t] {
+					for (std::size_t i = 0; i < 20000; ++i) {
+						const auto index = (i * 7 + t) % forms;
+						const auto expected = FormatEntity(std::to_string(index), name);
+						std::string json;
+						if (cache.Append(identity(index), now, json)) {
+							if (json != expected) {
+								wrong = true;
+							}
+							++hits;
+						} else {
+							cache.Store(identity(index), now, name, expected, true, false);
+						}
+					}
+				});
+			}
+			threads.emplace_back([&] {
+				for (std::size_t i = 0; i < 2000; ++i) {
+					// Every other pass reports a changed name, so entries are also dropped under load.
+					cache.RecheckNames(now + (i + 1) * 2s, [&](const char*) { return std::optional<std::string>(i % 2 ? name : "x"); });
+				}
+			});
+		}
+		Require(!wrong, "a concurrent entity cache read returned another entity's JSON");
+		Require(hits > 0, "the concurrent entity cache test never hit the cache");
+		std::cout << "entity cache threads: one build serves every thread, " << hits << " concurrent hits returned their own JSON\n";
 	}
 
 	void EntityCacheCopyAndKeyFailures()
 	{
-		EntityCache<1> cache;
+		const auto now = Clock::now();
+		EntityCache<1> cache(now);
 		int form;
+		std::string cached;
 		const char name[] = "Lydia";
 		const EntityIdentity identity{ .form = &form, .name = name, .generation = EntityCacheGeneration() };
-		cache.Store(identity, FormatEntity("Skyrim.esm:1", ""), false, false);
-		Require(!cache.Find(identity), "entity cache stored JSON after a failed name copy");
-		cache.Store(identity, FormatEntity(":1", name), true, true);
-		Require(!cache.Find(identity), "entity cache stored JSON with a fallback key");
+		cache.Store(identity, now, "", FormatEntity("Skyrim.esm:1", ""), false, false);
+		Require(!cache.Append(identity, now, cached), "entity cache stored JSON after a failed name copy");
+		cache.Store(identity, now, name, FormatEntity(":1", name), true, true);
+		Require(!cache.Append(identity, now, cached), "entity cache stored JSON with a fallback key");
 		const auto json = FormatEntity("Skyrim.esm:1", name);
-		cache.Store(identity, json, true, false);
-		const auto* cached = cache.Find(identity);
-		Require(cached && *cached == json, "entity cache did not cache successful name and key reads");
+		cache.Store(identity, now, name, json, true, false);
+		Require(cache.Append(identity, now, cached) && cached == json, "entity cache did not cache successful name and key reads");
 		std::cout << "entity cache admission: failed name copy skipped, fallback key skipped, successful name/key stored\n";
 	}
 
@@ -2298,6 +2519,10 @@ int wmain(int argc, wchar_t* argv[])
 		FileKeyCacheFallback();
 		EntityCacheIdentityAndBytes();
 		EntityCacheExpiry(root / "entity-cache-expiry");
+		EntityCacheNameRecheck();
+		EntityCacheNameAge();
+		EntityCacheLateStore();
+		EntityCacheConcurrent();
 		EntityCacheCopyAndKeyFailures();
 		AppendQuotedMatchesQuote();
 		TravelOriginState();

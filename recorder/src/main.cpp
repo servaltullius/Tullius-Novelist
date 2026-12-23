@@ -141,7 +141,6 @@ namespace recorder::plugin
 				auto* recorder = ActiveRecorder();
 				if (recorder) {
 					Timing timing(*recorder, Metric::poll);
-					ExpireEntityCachePeriodically();
 					const auto observed = recorder->Observe();
 					auto current = observed;
 					auto* player = RE::PlayerCharacter::GetSingleton();
@@ -198,6 +197,7 @@ namespace recorder::plugin
 							failures, g_lastWriteFailureUs.load()));
 					}
 					try {
+						RecheckEntityNames();
 						const auto observed = a_recorder->Observe();
 						if (observed.active) {
 							animation::Drain(*a_recorder, observed.epoch);

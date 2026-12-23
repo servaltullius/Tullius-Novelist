@@ -10,7 +10,9 @@ namespace recorder::plugin
 {
 	namespace
 	{
-		auto& g_entityCachePoll = *new EntityCachePoll(Clock::now());
+		// Sinks can still read these during static teardown, so they are never destroyed.
+		auto& g_entityCachePoll = *new EntityCachePoll;
+		auto& g_entityCache = *new EntityCache<4096>(Clock::now());
 
 		bool TryCopyText(const char* a_pointer, std::size_t a_limit, std::string& a_text)
 		{
@@ -78,9 +80,15 @@ namespace recorder::plugin
 		return ReadKey(a_form).text;
 	}
 
-	void ExpireEntityCachePeriodically()
+	void RecheckEntityNames()
 	{
-		g_entityCachePoll.ExpirePeriodically(Clock::now());
+		g_entityCache.RecheckNames(Clock::now(), [](const char* a_name) -> std::optional<std::string> {
+			std::string text;
+			if (!TryCopyText(a_name, kTextLimit, text)) {
+				return {};
+			}
+			return text;
+		});
 	}
 
 	void SamplePlayerName(const RE::PlayerCharacter& a_player)
@@ -140,7 +148,7 @@ namespace recorder::plugin
 			[](RE::FormID a_id) { return RE::TESForm::LookupByID(a_id); });
 	}
 
-	std::string Entity(const RE::TESForm& a_form)
+	void AppendEntity(std::string& a_out, const RE::TESForm& a_form)
 	{
 #if TN_MENU_TRACE
 		MenuSubTimer entity(&MenuTraceSignals::entityNs);
@@ -149,8 +157,8 @@ namespace recorder::plugin
 			++trace->entityCount;
 		}
 #endif
-		thread_local EntityCache<128> cache;
 		const auto generation = EntityCacheGeneration();
+		const auto now = Clock::now();
 		const auto* actor = a_form.As<RE::Actor>();
 		const auto* base = actor ? actor->GetActorBase() : nullptr;
 		const auto* ref = a_form.AsReference();
@@ -162,13 +170,13 @@ namespace recorder::plugin
 		nameLookup.Finish();
 #endif
 		const EntityIdentity identity{ &a_form, a_form.GetFormID(), base ? base->GetFormID() : 0, base, name, generation };
-		if (const auto* cached = cache.Find(identity)) {
+		if (g_entityCache.Append(identity, now, a_out)) {
 #if TN_MENU_TRACE
 			if (trace) {
 				++trace->entityCacheHits;
 			}
 #endif
-			return *cached;
+			return;
 		}
 #if TN_MENU_TRACE
 		if (trace) {
@@ -189,8 +197,15 @@ namespace recorder::plugin
 #if TN_MENU_TRACE
 		nameCopy.Finish();
 #endif
-		auto json = FormatEntity(key.text, copied ? std::string_view(text) : std::string_view{});
-		cache.Store(identity, json, copied, key.fallback);
+		const auto json = FormatEntity(key.text, copied ? std::string_view(text) : std::string_view{});
+		g_entityCache.Store(identity, now, text, json, copied, key.fallback);
+		a_out += json;
+	}
+
+	std::string Entity(const RE::TESForm& a_form)
+	{
+		std::string json;
+		AppendEntity(json, a_form);
 		return json;
 	}
 
@@ -233,7 +248,12 @@ namespace recorder::plugin
 
 	Object& Object::Form(std::string_view a_key, const RE::TESForm* a_form, const void* a_pointer)
 	{
-		return a_form ? Raw(a_key, Entity(*a_form)) : RawPointer(a_key, a_pointer);
+		if (!a_form) {
+			return RawPointer(a_key, a_pointer);
+		}
+		Field(a_key);
+		AppendEntity(_json, *a_form);
+		return *this;
 	}
 
 	Object& Object::FormId(std::string_view a_key, RE::FormID a_id, const RE::TESForm* a_form)
