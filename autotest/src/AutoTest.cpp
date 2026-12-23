@@ -547,7 +547,8 @@ namespace
 				if (part == 0) {
 					loadRequested.store(true);
 					NextPart();
-					manager->Load(save.c_str(), false);
+					// True loads past plugins the save needs but the profile lacks. False makes the engine ask first, and the load counts as failed.
+					manager->Load(save.c_str(), true);
 				} else if (loadMatched.load() < 0 || loaded.load() < 0) {
 					throw std::runtime_error("save load failed or kPreLoadGame named a different slot");
 				} else if (Stable(loadMatched.load() > 0 && loaded.load() > 0 && ready && !busy, 3s)) {
