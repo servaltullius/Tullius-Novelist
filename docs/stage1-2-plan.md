@@ -181,7 +181,7 @@
 - **소모품과 전투 중 장비 교체 (`TESEquipEvent` 1-2a 싱크 확장)**:
   - 플레이어 및 로드된 동료만 처리.
   - `baseObject`를 `LookupByID<RE::AlchemyItem>`로 조회해 `equipped == true`이면 `t:"consume"`, `c:"normal"`, `d:{"actor":…,"item":…,"kind":"potion"|"food"|"poison","hpPct":…,"mpPct":…,"spPct":…}` 기록(`AlchemyItem::IsFood()`, `AlchemyItem::IsPoison()`, 체력/매지카/기력 비율은 `GetActorValueMax` 기준).
-  - **독 바르기 주의**: 독 사용 시 확인 창 취소/수락과 `TESEquipEvent` vs `RE::PoisonedWeapon::Event` 발화는 0단계 미확인이다. 1-2b에서 `RE::PoisonedWeapon::Event`도 함께 구독(`t:"poison.apply"`, `c:"normal"`)하고 실기에서 취소/수락 동작을 대조한다.
+  - **독 바르기 주의**: 독 사용 시 확인 창 취소/수락과 `TESEquipEvent` vs `RE::PoisonedWeapon::Event` 발화는 0단계 미확인이다. 1-2b에서 `RE::PoisonedWeapon::Event`도 함께 구독(`t:"poison.apply"`, `c:"normal"`)하고 실기에서 취소/수락 동작을 대조한다. (2026-12-25 게임에서 확인: `poison.apply`만 오고 `consume`은 오지 않는다. 이 모드팩은 확인 창 없이 바른다. 근거는 [stage1-2b-execution.md](stage1-2b-execution.md) V1의 "점검표 B·C·D 자동 확인")
   - 책(형식 27)은 장비 교체로 치지 않는다(`book` 사건이 따로 온다).
   - `actor`가 플레이어이고 `IsInCombat()`이며 무기/방패/화살이면 `t:"equip.combat"`, `c:"detail"` 기록. 평상시 착용 변경은 1-2a의 `equip.snapshot` settle(2.7절)로 모은다.
 - **거래 문맥 (`BarterMenu` + `MenuTopicManager` — `TESTopicInfoEvent` 미구독)**:
@@ -283,7 +283,7 @@ AnimTags=
 - `TESFastTravelEndEvent`와 `location`/`cell`의 실기 발화 순서(2.5절).
 - `TESQuest::instanceData`의 `AddTask` 시점 갱신 타이밍 및 백그라운드 퀘스트 스레드와의 동시성 안전성(2.6절).
 - `DamageHook`에서 안쪽 훅(Calamity·Acheron 등)이 `a_original` 안에서 체력을 수정하는지 여부(3.1절).
-- 독 바르기 취소/수락 시 `TESEquipEvent` vs `RE::PoisonedWeapon::Event` 발화 패턴(3.4절).
+- 독 확인 창을 취소했을 때의 발화 패턴(3.4절). 바르면 `RE::PoisonedWeapon::Event`만 오는 것은 2026-12-25에 확인했다.
 - `MiscStatManager`/`QueryStat` 바이너리 바인딩 가용성(3.4절), TrueHUD 피해 슬롯 공존 여부, `ProcessLists` 탐지 폴링 안전성.
 - 필터링 후 1-2b의 실제 시간당 저장 용량과 10명 이상 전투 프레임 타임·프레임당 싱크 합계.
 - 1-2a 교차 검토(9.3절)에서 남긴 것: 폴링에서 `LookupByID`로 찾은 동료와 인벤토리 extra list의 수명, 저널 보충 중 엔진이 퀘스트 인스턴스를 동시에 해제하는 경우, `fastTravel.from`이 지도 닫힘 1초·로딩 닫힘 2초 타이머에 기대는 점(로딩 화면 없는 빠른 이동 포함), 메뉴 플래그와 출발 후보 사이의 짧은 경쟁, `health.json` 게시가 끝내 실패할 때 표시가 없는 점.
