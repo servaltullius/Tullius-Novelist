@@ -5,6 +5,7 @@ from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
+import math
 from pathlib import Path
 import re
 import sys
@@ -24,6 +25,10 @@ DOT_STREAM_GAP_MS = 75
 DOT_STREAM_SIZE_RATIO = 2
 DOT_STREAM_LIMIT_MS = 250
 PARRY_WINDOW_MS = 50
+SEARCH_END_MS = 5  # An enemy that gives up writes state 2 and 1 in one frame: at most 0.75 ms apart in the stored runs, other pairs 15 ms or more.
+SNEAK_POLL_MS = 750  # The recorder samples sneaking every 500 ms on a 250 ms tick and writes only changes.
+STRIKE_JOIN_MS = 100  # The player's opening strike can be written after the combat row: at most 33 ms later in the stored runs.
+FOUND_ATTACK_MS = 10_000
 STAT_JOIN_MS = 100
 CRISIS_BANDS = (50, 25, 10)
 EFFECT_WINDOW_MS = 2000
@@ -666,8 +671,7 @@ def bow_sequences(runs):
     for run in runs:
         boundaries = epoch_boundaries(run)
         fired = run.by_kind["bowShot"]
-        tags = {"bowdrawstart": "start", "bowdrawn": "full", "bowrelease": "release",
-                "arrowrelease": "release", "blockstartout": "block", "sbf_blockstart": "block"}
+        tags = {"bowdrawstart": "start", "bowdrawn": "full", "bowrelease": "release", "arrowrelease": "release"}
         signals = [(event.ms, event.seq, "shot", event) for event in fired]
         for event in run.by_kind["anim"]:
             signal = tags.get(event.data["tag"].lower())
@@ -677,35 +681,31 @@ def bow_sequences(runs):
             action = event.data["type"]
             if key(event.data, "actor") == "player" and action in (5, 6):
                 signals.append((event.ms, event.seq, "full" if action == 5 else "release", event))
-        full, block, canceled = None, None, None
+        full, canceled = None, None
         cancel_starts = {}
         for captured_ms, seq, signal, event in sorted(signals):
             if signal == "full":
-                full, block, canceled = (captured_ms, seq, event), None, None
-            elif signal == "block" and full is not None:
-                block = event
+                full, canceled = (captured_ms, seq, event), None
             elif signal == "start":
-                if full is not None and block is not None:
-                    canceled = (full, block, event)
-                else:
-                    canceled = None
-                full, block = None, None
-            elif signal == "release" and canceled is None:
-                full, block = None, None
+                # A new draw with no release since the full draw means it was given up. The tag can come twice per draw.
+                if full is not None:
+                    full, canceled = None, (full, event)
+            elif signal == "release":
+                full = None
             elif signal == "shot":
                 if canceled is not None:
-                    (drawn_ms, drawn_seq, drawn), blocked, restarted = canceled
-                    seqs = (drawn.seq, blocked.seq, restarted.seq, event.seq)
+                    (drawn_ms, drawn_seq, drawn), restarted = canceled
+                    seqs = (drawn.seq, restarted.seq, event.seq)
                     first, last = min(seqs), max(seqs)
                     if (bisect_right(boundaries, first) == bisect_right(boundaries, last)
                             and not gap_between(run, {"anim", "action", "bowShot"}, first, last)):
-                        entry = event.ref(previousSeq=drawn.seq, cancelSeq=blocked.seq, drawSeq=restarted.seq)
+                        entry = event.ref(previousSeq=drawn.seq, drawSeq=restarted.seq)
                         if event.data["fullDraw"]:
                             uncertain.append({**entry, "reason": "취소 신호 뒤 첫 발이 fullDraw=true"})
                         else:
                             after_cancel.append(entry)
                             cancel_starts[event.seq] = ((drawn_ms, drawn_seq), entry)
-                full, block, canceled = None, None, None
+                full, canceled = None, None
         for first, second, third in zip(fired, fired[1:], fired[2:] + [None]):
             if not first.data["fullDraw"] or second.data["fullDraw"]:
                 continue
@@ -720,48 +720,88 @@ def bow_sequences(runs):
                 continue
             draw, cancel = cancel_starts[third.seq]
             if draw > (second.ms, second.seq) and not gap_between(run, {"bowShot"}, second.seq, third.seq):
-                pairs.append({**pair, "afterCancelSeq": third.seq, "cancelSeq": cancel["cancelSeq"]})
+                pairs.append({**pair, "afterCancelSeq": third.seq, "drawSeq": cancel["drawSeq"]})
     status = PASS if pairs else UNAVAILABLE if partial_pairs else UNSEEN
     yield Finding(COMBAT, "bowShot.sequence", status, len(pairs),
                   f"완전 당김 → 짧은 당김 → 취소 추정 뒤 짧은 당김 {len(pairs)}회", pairs + partial_pairs)
     status = UNAVAILABLE if uncertain or shots and not after_cancel else PASS if after_cancel else UNSEEN
     yield Finding(COMBAT, "bowShot.afterCancel", status, len(uncertain) + len(after_cancel),
-                  f"완전 당김·막기·새 당김 뒤 첫 발 fullDraw=false {len(after_cancel)}건"
+                  f"완전 당김 뒤 놓지 않고 새로 당긴 첫 발 fullDraw=false {len(after_cancel)}건"
                   " · 태그와 액션으로 취소를 추정", uncertain + after_cancel)
 
 
+def sneaking_when(run, samples, event):
+    """Return the row that holds at the event, or None if a late or lost change leaves the state open."""
+    index = bisect_right(samples, event.ms, key=lambda sample: sample.ms)
+    if not index:
+        return None
+    current = samples[index - 1]
+    change = next((sample for sample in samples[index:] if sample.data["value"] != current.data["value"]), None)
+    if change is not None and change.ms - event.ms < SNEAK_POLL_MS:
+        return None
+    # The recorder writes a lost change again at a later poll.
+    if gap_between(run, {"player.state"}, current.seq, change.seq if change is not None else math.inf):
+        return None
+    return current
+
+
 def sneaking_detection(runs):
+    """Find enemies that start a fight with the sneaking player, unless the player struck first, and then attack."""
     matches, uncertain = [], []
-    transitions = 0
+    gave_up = 0
     for run in runs:
-        states = [event for event in run.by_kind["player.state"] if event.data["what"] == "sneaking"]
-        previous = {}
+        samples = sorted((event for event in run.by_kind["player.state"] if event.data["what"] == "sneaking"),
+                         key=lambda sample: sample.ms)
+        strikes, attacks = defaultdict(list), defaultdict(list)
+        for kind, attacker_field in (("hit", "cause"), ("damage", "attacker")):
+            for event in run.by_kind[kind]:
+                attacker, target = key(event.data, attacker_field), key(event.data, "target")
+                if attacker == "player":
+                    strikes[target].append(event)
+                elif target == "player":
+                    attacks[attacker].append(event)
+        previous, ended = {}, {}
         for event in run.by_kind["combat"]:
             actor = key(event.data, "actor")
             if actor in (None, "player"):
                 continue
             prior = previous.get(actor)
             previous[actor] = event
-            if (prior is None or prior.data["state"] != 2 or event.data["state"] != 1
-                    or key(prior.data, "target") != "player" or key(event.data, "target") != "player"):
+            if event.data["state"] != 1 or key(event.data, "target") != "player":
                 continue
-            transitions += 1
-            if not states or gap_between(run, {"combat"}, prior.seq, event.seq):
-                uncertain.append(event.ref(previousSeq=prior.seq, reason="수색→전투 또는 은신 상태 근거 부족"))
+            searched = prior is not None and prior.data["state"] == 2 and key(prior.data, "target") == "player"
+            if searched and event.ms - prior.ms < SEARCH_END_MS:
+                gave_up += 1
+                ended[actor] = previous.pop(actor)
                 continue
-            state = min(states, key=lambda sample: abs(sample.ms - event.ms))
-            distance = abs(state.ms - event.ms)
-            first, last = sorted((state.seq, event.seq))
-            entry = event.ref(previousSeq=prior.seq, stateSeq=state.seq, intervalMs=round(distance, 3))
-            if (gap_between(run, {"player.state"}, first, last)
-                    or any(abs(sample.ms - event.ms) == distance and sample.data["value"] != state.data["value"]
-                           for sample in states)):
-                uncertain.append({**entry, "reason": "가장 가까운 은신 상태를 하나로 정할 수 없음"})
-            elif state.data["value"]:
+            if prior is not None and not searched:
+                continue
+            state = sneaking_when(run, samples, event)
+            if state is not None and not state.data["value"]:
+                continue
+            entry = event.ref() if state is None else event.ref(stateSeq=state.seq)
+            if searched:
+                uncertain.append({**entry, "previousSeq": prior.seq, "reason": "수색→전투가 들킴인지 게임에서 확인하지 못함"})
+                continue
+            end = ended.get(actor)
+            if any((end is None or strike.ms > end.ms) and strike.ms <= event.ms + STRIKE_JOIN_MS
+                   for strike in strikes[actor]):
+                continue
+            attack = next((attack for attack in attacks[actor] if 0 <= attack.ms - event.ms <= FOUND_ATTACK_MS), None)
+            if attack is None:
+                uncertain.append({**entry, "reason": "전투 시작 뒤 그 적의 공격 미관측"})
+                continue
+            entry["attackSeq"] = attack.seq
+            if state is None:
+                uncertain.append({**entry, "reason": "그 순간의 은신 상태를 정할 수 없음"})
+            elif gap_between(run, {"combat", "hit", "damage"}, 0 if end is None else end.seq, attack.seq):
+                uncertain.append({**entry, "reason": "앞선 전투 또는 타격 기록 유실"})
+            else:
                 matches.append(entry)
     status = PASS if matches else UNAVAILABLE if uncertain else UNSEEN
     return Finding(LIFE, "sneaking.detected", status, len(matches),
-                   f"같은 개체의 플레이어 대상 수색→전투 {transitions}건 · 가장 가까운 은신 표본이 true {len(matches)}건",
+                   f"은신한 플레이어에게 먼저 전투를 시작해 공격한 적 {len(matches)}건"
+                   f" · 수색을 포기하고 전투가 풀린 {gave_up}건은 들킴으로 세지 않음",
                    matches + uncertain)
 
 
@@ -1550,7 +1590,8 @@ def evidence_text(entry):
                               ("stateSeq", "상태 seq"), ("traceSeq", "trace seq"), ("logLine", "로그 줄"),
                               ("statSeq", "통계 seq"), ("merchantSeq", "상인 seq"), ("openSeq", "열림 seq"),
                               ("closeSeq", "닫힘 seq"), ("enterSeq", "진입 seq"), ("itemSeq", "물품 seq"),
-                              ("cancelSeq", "막기 seq"), ("drawSeq", "새 당김 seq"), ("afterCancelSeq", "취소 뒤 발사 seq")):
+                              ("drawSeq", "새 당김 seq"), ("afterCancelSeq", "취소 뒤 발사 seq"),
+                              ("attackSeq", "적 공격 seq")):
         if field_name in entry:
             parts.append(f"{label}={entry[field_name]}")
     if "intervalMs" in entry:

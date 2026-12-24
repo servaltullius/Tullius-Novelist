@@ -1097,7 +1097,7 @@ def stage12b_report(output):
     full_seq = add("bowShot", 3400, weapon=item, ammoId=1, fullDraw=True)
     short_seq = add("bowShot", 3410, weapon=item, ammo=item, fullDraw=False)
     add("action", 3420, actor=player, type=5, slot=0, source=item)
-    cancel_seq = add("anim", 3430, id="player", tag="blockStartOut", lagMs=1)
+    redraw_seq = add("anim", 3430, id="player", tag="bowDrawStart", lagMs=1)
     add("anim", 3440, id="player", tag="bowDrawStart", lagMs=1)
     canceled_shot = add("bowShot", 3450, weapon=item, ammo=item, fullDraw=False)
     add("spell.cast", 3460, caster=player, spell=item)
@@ -1131,8 +1131,8 @@ def stage12b_report(output):
     exit_seq = add("furniture", 5700, furniture=item, entering=False)
     sneaking_seq = add("player.state", 5800, what="sneaking", value=True, baseline=True)
     rows[sneaking_seq - 1]["c"] = "low"
-    searching_seq = add("combat", 5900, actor=enemy, target=player, state=2)
     detected_seq = add("combat", 6000, actor=enemy, target=player, state=1)
+    attack_seq = add("hit", 8200, target=player, cause=enemy, sourceId=123, power=False, sneak=False, bash=False, blocked=False)
     add("damage.dot", 8270, **dot)
 
     root, run_path = fixture(output, "b2-pass", records(rows)[:-1],
@@ -1177,14 +1177,14 @@ def stage12b_report(output):
         "crisis.rearm": {"seq": rearm_seqs[-1], "previousSeq": recovery_seqs[-1] - 1, "band": 10},
         "kill.killMove": {"seq": kill_seq, "stateSeq": state_seq},
         "bowShot.sequence": {"seq": short_seq, "previousSeq": full_seq, "afterCancelSeq": canceled_shot},
-        "bowShot.afterCancel": {"seq": canceled_shot, "cancelSeq": cancel_seq},
+        "bowShot.afterCancel": {"seq": canceled_shot, "drawSeq": redraw_seq},
         "anim.limit": {"logLine": 4, "max": 32},
         "anim.raceSwitch": {"seq": player_tag_seq, "traceSeq": 3},
         "barter.merchant": {"seq": item_seq, "merchantSeq": merchant_seq, "openSeq": open_seq, "closeSeq": close_seq},
         "lock.picked": {"seq": lock_seq, "statSeq": lock_stat_seq, "intervalMs": -100.0},
         "pickpocket": {"seq": pick_seq, "statSeq": pick_stat_seq, "itemSeq": pick_item_seq, "intervalMs": 100.0},
         "furniture": {"seq": exit_seq, "enterSeq": enter_seq},
-        "sneaking.detected": {"seq": detected_seq, "previousSeq": searching_seq, "stateSeq": sneaking_seq},
+        "sneaking.detected": {"seq": detected_seq, "stateSeq": sneaking_seq, "attackSeq": attack_seq},
     })
     if (passing["crisis.rearm"]["count"] != 3 or passing["anim.raceSwitch"]["count"] != 1
             or passing["anim.limit"]["count"] != 1):
@@ -1560,10 +1560,10 @@ def stage12b_report(output):
     case("r10-capacity-with-gap", [gap(effect=4096), effect_row, repeated], {"effect": "판정 불가"})
 
     # 11. The checklist is handled separately.
-    # 12. Find ordered shots and use the nearest sneaking state of the same encounter.
+    # 12. Find ordered shots and use the sneaking state at the moment the enemy finds the player.
     case("r12-reverse-bow", [row(short_seq, ms=3400), row(full_seq, ms=3410)],
          {"bowShot": "통과", "bowShot.sequence": "미관측", "bowShot.afterCancel": "판정 불가"})
-    cancel_sequence = [row(seq) for seq in range(cancel_seq - 1, canceled_shot + 1)]
+    cancel_sequence = [row(seq) for seq in range(redraw_seq - 1, canceled_shot + 1)]
     case("r12-cancel-before-two-shots", [*cancel_sequence, row(full_seq, ms=3460), row(short_seq, ms=3470)],
          {"bowShot.sequence": "미관측", "bowShot.afterCancel": "통과"})
     case("r12-missing-cancel-shot", [row(full_seq), row(short_seq)], {"bowShot.sequence": "미관측"})
@@ -1573,21 +1573,66 @@ def stage12b_report(output):
     require({entry["item"]: entry for entry in split_result["results"]},
             {"bowShot.sequence": "미관측", "bowShot.afterCancel": "통과"})
     case("r12-bow-gap", [row(full_seq), gap(bowShot=1), row(short_seq)], {"bowShot.sequence": "판정 불가"})
-    case("r12-cancel-short-missing", [row(seq) for seq in range(cancel_seq - 1, canceled_shot)] +
+    case("r12-cancel-short-missing", [row(seq) for seq in range(redraw_seq - 1, canceled_shot)] +
          [row(canceled_shot, d=dict(row(canceled_shot)["d"], fullDraw=True))], {"bowShot.afterCancel": "판정 불가"})
     sneaking = row(sneaking_seq)
-    searching = row(searching_seq)
     detected = row(detected_seq)
-    case("r12-other-actor", [sneaking, searching, dict(detected, d={"actor": other, "target": player, "state": 1})],
-         {"sneaking.detected": "미관측"})
-    for name, combat_rows in (
-        ("companion-target", [dict(entry, d=dict(entry["d"], target=other)) for entry in (searching, detected)]),
-        ("target-changed", [dict(searching, d=dict(searching["d"], target=other)), detected]),
+    attack = row(attack_seq)
+    standing = dict(sneaking, d={"what": "sneaking", "value": False, "baseline": True})
+    # The recorder polls sneaking and writes only changes, so the last row before the event holds until the next change.
+    for name, state_rows, status in (
+        ("crouched-later", [standing, dict(sneaking, ms=detected["ms"] + 900)], "미관측"),
+        ("crouched-within-poll", [standing, dict(sneaking, ms=detected["ms"] + 100)], "판정 불가"),
+        ("stood-within-poll", [sneaking, dict(standing, ms=detected["ms"] + 100)], "판정 불가"),
+        ("stood-later", [sneaking, dict(standing, ms=detected["ms"] + 900)], "통과"),
+        ("state-missing", [dict(sneaking, ms=detected["ms"] + 900)], "판정 불가"),
+        ("state-lost", [sneaking, gap(**{"player.state": 1})], "판정 불가"),
     ):
-        case(f"r12-{name}", [sneaking, *combat_rows], {"sneaking.detected": "미관측"})
-    case("r12-nearest-no-sneak", [sneaking, searching, detected,
-                                  dict(sneaking, ms=6010, d={"what": "sneaking", "value": False, "baseline": False})],
-         {"sneaking.detected": "미관측"})
+        case(f"r12-{name}", [*state_rows, detected, attack], {"sneaking.detected": status})
+    # A lost change is written at a later poll, so a gap between the event and that row leaves the moment open.
+    case("r12-state-lost-after", [sneaking, detected, gap(**{"player.state": 1}), dict(standing, ms=detected["ms"] + 900),
+                                  attack], {"sneaking.detected": "판정 불가"})
+
+    # An idle enemy that finds the player writes state 1 without state 2, and then attacks.
+    def strike(ms):
+        return dict(attack, ms=ms, d=dict(attack["d"], target=enemy, cause=player))
+
+    def on(target, event):
+        return dict(event, d=dict(event["d"], target=target))
+
+    again = dict(detected, ms=detected["ms"] + 500)
+    for name, combat_rows, status in (
+        ("no-attack", [detected, again], "판정 불가"),
+        ("late-attack", [detected, dict(attack, ms=detected["ms"] + 10_100)], "판정 불가"),
+        ("struck-first", [strike(detected["ms"] - 5), detected, attack], "미관측"),
+        ("struck-in-same-moment", [detected, strike(detected["ms"] + 32), attack], "미관측"),
+        ("fought-back", [detected, strike(detected["ms"] + 500), attack], "통과"),
+        ("strike-lost", [gap(hit=1), detected, attack], "판정 불가"),
+        ("strike-lost-after", [detected, gap(hit=1), attack], "판정 불가"),
+        ("companion-first", [on(other, detected), again, attack], "미관측"),
+        ("other-attacker", [detected, dict(attack, d=dict(attack["d"], cause=other))], "판정 불가"),
+    ):
+        case(f"r12-found-{name}", [sneaking, *combat_rows], {"sneaking.detected": status})
+    case("r12-found-standing", [standing, detected, attack], {"sneaking.detected": "미관측"})
+
+    # An enemy that gives up writes state 2 and 1 in one frame. Its next state 1 starts a new fight.
+    fight = dict(detected, ms=detected["ms"] - 3000)
+    seen_standing = [dict(standing, ms=fight["ms"] - 100), fight]
+    then_hidden = [*seen_standing, dict(sneaking, ms=fight["ms"] + 900)]
+    searching = dict(detected, ms=detected["ms"] - 1000, d=dict(detected["d"], state=2))
+    gave_up = [searching, dict(detected, ms=searching["ms"] + 0.5)]
+    # State 2 and then 1 also comes in the middle of a melee, so it does not show that the enemy found the player.
+    back_to_fight = [searching, dict(detected, ms=searching["ms"] + 15), attack]
+    for name, combat_rows, status in (
+        ("gave-up", [*then_hidden, *gave_up], "미관측"),
+        ("gave-up-found-again", [*then_hidden, strike(fight["ms"] + 950), *gave_up, detected, attack], "통과"),
+        ("gave-up-struck-again", [*then_hidden, *gave_up, strike(detected["ms"] - 5), detected, attack], "미관측"),
+        ("search-to-fight-hidden", [*then_hidden, *back_to_fight], "판정 불가"),
+        ("search-to-fight-standing", [*seen_standing, *back_to_fight], "미관측"),
+        ("companion-target", [sneaking, on(other, searching), on(other, detected), attack], "미관측"),
+        ("target-changed", [sneaking, on(other, searching), detected, attack], "미관측"),
+    ):
+        case(f"r12-{name}", combat_rows, {"sneaking.detected": status})
 
     # 13. A valid run cannot hide an unreadable, explicitly named second file.
     for name, first_line in (("empty", b""), ("partial", b'{"k":"run"'), ("missing", None)):
