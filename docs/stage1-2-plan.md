@@ -197,7 +197,7 @@
     - **통계 기준선(`stat.baseline`)**: CommonLibSSE-NG v9 헤더에는 `MiscStatManager` 조회 API가 없다(RTTI만 존재). 1-2b 착수 시 DRM 해제 바이너리(1.5.97·1.6.1170·1.7.104)로 `QueryStat` 주소/시그니처를 확인하면 `AddTask`에서 1회 `t:"stat.baseline"`을 남기고, 확인 불가 또는 버전 불일치 시 실시간 `TESTrackedStatsEvent`만 먼저 도입한다.
 - **은신 들킴(탐지 폴링) 보류 조건**:
   - 설계 4.3 표의 `ProcessLists` 폴링은 "게임의 액터 목록을 잠금 없이 훑지 않는다"([stage1-plan.md](stage1-plan.md) 6장)는 원칙과 충돌할 수 있다.
-  - 1-2b 착수 시 `ProcessLists` 락·스레드 안전성을 1.6.1170 바이너리로 먼저 검증하고, 안전하지 않으면 `TESCombatEvent`의 `searching`→`combat` 전환으로 대체한다(미확인).
+  - 1-2b 착수 시 `ProcessLists` 락·스레드 안전성을 1.6.1170 바이너리로 먼저 검증하고, 안전하지 않으면 `TESCombatEvent`로 대체한다. 은신 중에 그 적의 전투가 시작된 `combat` 줄과 이어진 공격으로 판정한다(2026-12-25 게임에서 확인). `searching`→`combat` 전환은 근접전 중에도 나와 들킴의 근거로 쓰지 않는다. 근거는 [stage1-2b-execution.md](stage1-2b-execution.md)의 V1 "은신 들킴(C-4) 확인"에 있다.
 
 ### 3.5 모드팩 어댑터와 진단 (`health.json`)
 
