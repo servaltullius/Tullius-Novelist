@@ -43,7 +43,7 @@ UTC_PRECISION_MS = 1
 UTC_PRECISION = timedelta(milliseconds=UTC_PRECISION_MS)
 TRACE_START_LIMIT = timedelta(seconds=1)
 HEALTH_WRITE_INTERVAL = timedelta(seconds=62)  # 60 s refresh plus the writer's 2 s flush.
-STAT_NAMES = {"lock.picked": "Locks Picked", "pickpocket": "Pockets Picked", "chest": "Chests Looted"}
+STAT_NAMES = {"lock.picked": "Locks Picked", "pickpocket": "Pockets Picked"}
 EFFECT_GROUPS = {
     "detrimental": ("detrimental",),
     "restore": ("restore",),
@@ -1388,8 +1388,31 @@ def stat_joins(runs, kind, name):
                     entry["reason"] = "item.from의 ref=…;base=…는 액터 베이스가 있는 비플레이어 액터의 키"
             matched.append(entry)
     reason = f"{name} · ±{STAT_JOIN_MS}ms에서 증가한 통계 조인 {len(matched)}/{len(signals)}건"
-    item = "chest.stat" if kind == "chest" else kind
-    return observation(LIFE, item, signals, reason, status=UNAVAILABLE if missing else None, evidence=missing + matched)
+    return observation(LIFE, kind, signals, reason, status=UNAVAILABLE if missing else None, evidence=missing + matched)
+
+
+def chest_items(runs):
+    signals = events_of(runs, "chest")
+    matched, missing = [], []
+    for run in runs:
+        # The game raises Chests Looted without a TESTrackedStatsEvent, so the item taken with it is the evidence.
+        transfers = deque(event for event in run.by_kind["item"]
+                          if item_moved(event) and key(event.data, "to") == "player"
+                          and key(event.data, "from") not in (None, "player"))
+        for event in run.by_kind["chest"]:
+            while transfers and transfers[0].ms < event.ms - STAT_JOIN_MS:
+                transfers.popleft()
+            if transfers and transfers[0].ms <= event.ms + STAT_JOIN_MS:
+                transfer = transfers.popleft()
+                matched.append(event.ref(itemSeq=transfer.seq, intervalMs=round(transfer.ms - event.ms, 3)))
+                # The other items taken from the same container cannot support another chest row.
+                transfers = deque(other for other in transfers if other.ms > event.ms + STAT_JOIN_MS
+                                  or key(other.data, "from") != key(transfer.data, "from"))
+            else:
+                missing.append(event.ref(reason="플레이어가 꺼낸 물품 근거 없음"))
+    reason = f"±{STAT_JOIN_MS}ms에서 플레이어가 꺼낸 물품 조인 {len(matched)}/{len(signals)}건"
+    return observation(LIFE, "chest.item", signals, reason, status=UNAVAILABLE if missing else None,
+                       evidence=missing + matched)
 
 
 def furniture_pairs(runs):
@@ -1555,7 +1578,7 @@ def findings_for(runs, starts, args, unreadable):
         effect_windows(runs, effect_coverage),
         dot_windows(runs), parry_windows(runs), *animation_joins(runs),
         item_noise(runs, health, health_error), barter(runs), furniture_pairs(runs), stat_baselines(runs),
-        *(stat_joins(runs, kind, name) for kind, name in STAT_NAMES.items()),
+        *(stat_joins(runs, kind, name) for kind, name in STAT_NAMES.items()), chest_items(runs),
     ]
     by_item = {row.item: row for row in specialized}
     supplements = {
@@ -1567,7 +1590,7 @@ def findings_for(runs, starts, args, unreadable):
         "anim": (by_item["anim.player"], by_item["anim.enemy"]),
         "anim.actor": (animation_limit(runs, starts, log, log_error),
                        animation_race_switch(runs, trace, trace_error, clocks)),
-        "chest": (by_item["chest.stat"],),
+        "chest": (by_item["chest.item"],),
         "pickpocket": (sneaking_detection(runs),),
     }
     for kind, schema in SCHEMAS.items():

@@ -1020,6 +1020,7 @@ def stage12b_report(output):
     enemy = {"key": "ref=dyn:FF000001;base=Skyrim.esm:100", "name": "합성 적"}
     other = {"key": "ref=dyn:FF000002;base=Skyrim.esm:100", "name": "합성 상대"}
     item = {"key": "Skyrim.esm:123", "name": "합성 물건"}
+    container = {"key": "dyn:FF000003", "name": "합성 상자"}
     noisy = {"key": "Test%20Noise.esp:ABC", "name": "합성 잡음 물건"}
     ignored = {"key": "TEST%20Ignore.esp:ABC", "name": "합성 무시 효과"}
     classes = {"damage": "detail", "damage.dot": "detail", "crisis": "critical", "hit": "detail",
@@ -1072,8 +1073,7 @@ def stage12b_report(output):
                     raise ValueError(f"B2 {item_name}: missing evidence {wanted}, got {actual}")
 
     add("baseline", 1500)
-    baseline_seq = add("stat.baseline", 1500, stats={"Locks Picked": 0, "Pockets Picked": 0,
-                                                   "Chests Looted": 0, "Synthetic Stat": -1})
+    baseline_seq = add("stat.baseline", 1500, stats={"Locks Picked": 0, "Pockets Picked": 0, "Synthetic Stat": -1})
     hit_seq = add("damage", 1510, target=player, attacker=enemy, reported=-55, hpAfter=45, hpMax=100, bigHit=True)
     rows[hit_seq - 1]["c"] = "critical"
     rearm_seqs, recovery_seqs = [], []
@@ -1125,8 +1125,8 @@ def stage12b_report(output):
     pick_seq = add("pickpocket", 5300, numItems=1)
     pick_item_seq = add("item", 5350, item=item, count=1, to=player, **{"from": enemy})
     pick_stat_seq = add("stat", 5400, stat="Pockets Picked", value=1)
-    add("stat", 5500, stat="Chests Looted", value=1)
-    add("chest", 5500)
+    chest_seq = add("chest", 5500)
+    chest_item_seq = add("item", 5501, item=item, count=1, to=player, **{"from": container})
     enter_seq = add("furniture", 5600, furniture=item, entering=True, benchType=5)
     exit_seq = add("furniture", 5700, furniture=item, entering=False)
     sneaking_seq = add("player.state", 5800, what="sneaking", value=True, baseline=True)
@@ -1183,6 +1183,7 @@ def stage12b_report(output):
         "barter.merchant": {"seq": item_seq, "merchantSeq": merchant_seq, "openSeq": open_seq, "closeSeq": close_seq},
         "lock.picked": {"seq": lock_seq, "statSeq": lock_stat_seq, "intervalMs": -100.0},
         "pickpocket": {"seq": pick_seq, "statSeq": pick_stat_seq, "itemSeq": pick_item_seq, "intervalMs": 100.0},
+        "chest.item": {"seq": chest_seq, "itemSeq": chest_item_seq, "intervalMs": 1.0},
         "furniture": {"seq": exit_seq, "enterSeq": enter_seq},
         "sneaking.detected": {"seq": detected_seq, "stateSeq": sneaking_seq, "attackSeq": attack_seq},
     })
@@ -1293,7 +1294,7 @@ def stage12b_report(output):
              "anim.enemy": {"seq": enemy_tag_seq},
              "item.noise": {"seq": noise_seq}})
     require(bad_logic, {"damage.dot": "판정 불가", "anim.raceSwitch": "미관측", "lock.picked": "판정 불가",
-                        "pickpocket": "판정 불가", "chest": "통과", "chest.stat": "판정 불가"})
+                        "pickpocket": "판정 불가", "chest": "통과", "chest.item": "판정 불가"})
 
     # The same enemy ID in a separate run cannot resolve a tag in this run.
     orphan = run_case("b2-other-run-orphan", [rows[enemy_tag_seq - 1]], 1,
@@ -1451,8 +1452,22 @@ def stage12b_report(output):
          {"pickpocket": "통과"}, evidence={"pickpocket": {"seq": 3, "itemSeq": 4, "statSeq": 5}})
     case("r06-theft-noise-item", [*pocket, row(pick_item_seq, d=dict(row(pick_item_seq)["d"], noise=True)),
                                  row(pick_stat_seq)], {"pickpocket": "통과"})
-    chest = next(event for event in rows if event["t"] == "chest")
-    case("r06-chest-notification-alone", [chest], {"chest": "통과", "chest.stat": "판정 불가"})
+    chest, loot = row(chest_seq), row(chest_item_seq)
+    case("r06-chest-notification-alone", [chest], {"chest": "통과", "chest.item": "판정 불가"})
+    case("r06-chest-item-first", [row(chest_item_seq, ms=5400), chest], {"chest.item": "통과"},
+         evidence={"chest.item": {"seq": 2, "itemSeq": 1, "intervalMs": -100.0}})
+    case("r06-chest-item-late", [chest, row(chest_item_seq, ms=5601)], {"chest.item": "판정 불가"})
+    case("r06-chest-one-item-for-two", [chest, loot, row(chest_seq, ms=5502)], {"chest.item": "판정 불가"},
+         evidence={"chest.item": {"seq": 3}})
+    # Taking everything leaves several item rows, but one container is looted once.
+    case("r06-chest-repeated", [chest, loot, row(chest_item_seq, ms=5502), row(chest_seq, ms=5503)],
+         {"chest.item": "판정 불가"}, evidence={"chest.item": {"seq": 4}})
+    case("r06-two-chests", [chest, loot, row(chest_item_seq, ms=5502, d=dict(loot["d"], **{"from": other})),
+                            row(chest_seq, ms=5503)],
+         {"chest.item": "통과"}, evidence={"chest.item": {"seq": 4, "itemSeq": 3}})
+    for name, moved in (("put-in", {"item": item, "count": 1, "from": player, "to": container}),
+                        ("no-source", {"item": item, "count": 1, "to": player})):
+        case(f"r06-chest-{name}", [chest, row(chest_item_seq, d=moved)], {"chest.item": "판정 불가"})
 
     # 7. Two different pieces of furniture cannot both be open.
     enter, leave = row(enter_seq), row(exit_seq)
