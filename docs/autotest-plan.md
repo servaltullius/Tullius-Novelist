@@ -237,4 +237,5 @@
 - 기록기 0.3.0으로는 첫 자동 시험이다. `saveUs` 2.1µs, `writeUs` 0.3µs, `menu` p99 15µs(표본 120), 새 크래시 파일 없음.
 - 사전 검사의 안내는 비교 실행 뒤에 넣었다. 실제 프로필로 돌린 사전 검사에서 위의 세 이름이 나오고, 이번에 저장한 세이브에서는 0개다. 게임을 띄우는 실행에서는 아직 보지 않았다.
 - 설치: 2026-12-24 07:45 KST에 MO2 `houseCARL - TulliusNovelistTest`의 시험 DLL을 `275FFD9C`로 바꿨다. 되돌릴 DLL은 `G:\skyrim-build\TulliusNovelist\autotestfix\backup`에, 두 실행의 단계 로그와 판정은 `autotestfix`에 있다.
-- 남은 것: `prepare`와 `coc`는 다시 돌리지 않았다. `prepare`의 불러오기 코드는 `game`과 같고, `coc`는 세이브를 불러오지 않는다. 사전 검사는 시험 DLL이 있는지만 보고 빌드 산출물과 비교하지 않으므로, 옛 시험 DLL이 설치돼 있으면 `load`에서 다시 실패한다. 이번 실행이 남긴 세이브 `TN_autotest_a198f792e3ed46ceb3bb2b0e0b0c87f4`는 시험 프로필에 그대로 있다.
+- `coc`(2026-12-24 10:02 KST, 같은 시험 DLL과 기록기로 한 번): 판정 4/4, 종료 코드 0. 세이브 폴더의 파일은 늘거나 줄지 않았고 새 크래시 파일도 없다. 기록은 `autotestfix`의 `coc-report.txt`와 `coc-stages.tsv`에 있다.
+- 남은 것: `prepare`는 다시 돌리지 않았다. 불러오기 코드는 `game`과 같다. 사전 검사는 시험 DLL이 있는지만 보고 빌드 산출물과 비교하지 않으므로, 옛 시험 DLL이 설치돼 있으면 `load`에서 다시 실패한다. `game` 실행이 남긴 세이브 `TN_autotest_a198f792e3ed46ceb3bb2b0e0b0c87f4`는 시험 프로필에 그대로 있다.
