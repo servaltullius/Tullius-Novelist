@@ -1,6 +1,7 @@
 # Tullius Novelist (툴리우스 소설가) 설계 초안
 
-- 판: v0.7.1 (2026-12-06)
+- 판: v0.7.2 (2026-12-25)
+- v0.7.2에서 바뀐 것: 기록기가 적의 전투 종료(`none`)를 남기지 않는다는 실측을 4.2절의 전투 상태에 적었다. 조우를 닫는 규칙은 2단계에서 다시 정한다.
 - v0.7.1에서 바뀐 것: `SpellsLearned`의 첫 칸이 AE에서 주문이 아닌 까닭을 디스어셈블로 확인했다. 기록기 0.1.1부터 AE에서는 배운 주문을 플레이어의 `addedSpells`에서 얻는다. 4.2장의 주문 습득 행과 13장 위험에 반영했다(**(v0.7.1)** 표시).
 - v0.7에서 바뀐 것: 1단계 1-1 기록기를 만들면서 저장 구조를 바꿨다([stage1-plan.md](stage1-plan.md) 2~5장). **5.3~5.5와 6.1~6.2는 그 문서가 대신한다.** 실행마다 파일 하나에 덧붙이기만 하고, 세이브는 `(실행, 몇 번째 사건까지)`로만 기록한다. 장의 위치도 `(runId, seq)`가 된다. 새 게임의 신호 순서를 확인했고(12장), 저장 신호가 다른 스레드로 올 수 있음을 5.2에 적었다(**(v0.7)** 표시).
 - v0.6.8에서 바뀐 것: 마법책 없는 주문 습득 신호를 버리는 규칙(v0.6.6)을 고쳤다. 스킬 젬처럼 아이템을 쓴 순간에 온 신호는 남긴다(3장의 주문 습득 행, **(v0.6.8)** 표시, 결과 문서 N 절).
@@ -196,7 +197,7 @@
 | MVP | 장소 발견 | `LocationDiscovery::Event`(`mapMarkerData`, `worldspaceID`) | `mapMarkerData->locationName`, worldspace, 마커 ref 키 | 이름만으로 장소를 식별하지 않는다. 같은 이름의 장소가 있을 수 있다. |
 | MVP | 지역 클리어 | `LocationCleared::Event`(payload 없음) | 그때 플레이어의 장소 | `confidence: 추정`, `source: currentLocation`으로 저장한다. 사실로 올리지 않는다. |
 | MVP | 빠른 이동 | `TESFastTravelEndEvent`(`fastTravelEndHours`) | 경과 시간 | 출발지는 지도 메뉴를 열 때 캡처한 장소로 한다(`MenuOpenCloseEvent`). 없으면 unknown이다. 도착지는 다음 장소 이동 사건이다. **(v0.5)** 실측 순서(빠른 이동 3번, 실행 3개): `MapMenu` 열림 → `MessageBoxMenu`(이동 확인) → `MapMenu` 닫힘 → 곧바로 `Loading Menu` → 위치 변경. 지도를 열었다가 이동 없이 닫으면 로딩이 없다. `TESFastTravelEndEvent` 자체는 계측하지 않았으므로 1단계에서 이 순서와 대조한다. |
-| MVP | 전투 상태 | `TESCombatEvent`(actor, target, none/combat/searching) | 관련 actor 키, 상태 | **조우 집계 규칙**: 플레이어나 동료가 combat에 들어가면 조우를 연다. 추적 중인 모든 actor가 none인 상태가 실시간 5초 이상 이어지면 닫는다. searching은 종료가 아니다. 세이브나 로드 경계에서는 "중단"으로 닫는다. 상대 수는 "관측된 최소치"로 표시한다. |
+| MVP | 전투 상태 | `TESCombatEvent`(actor, target, none/combat/searching) | 관련 actor 키, 상태 | **조우 집계 규칙**: 플레이어나 동료가 combat에 들어가면 조우를 연다. 추적 중인 모든 actor가 none인 상태가 실시간 5초 이상 이어지면 닫는다. searching은 종료가 아니다. 세이브나 로드 경계에서는 "중단"으로 닫는다. 상대 수는 "관측된 최소치"로 표시한다. **(v0.7.2)** 실측(2026-12-25): 기록에 `none`은 동료 쪽만 남고 적은 한 번도 남지 않아, 위의 닫는 규칙을 그대로 쓸 수 없다. 2단계에서 마지막 전투·피해 줄 뒤의 시간으로 닫을지, 기록기가 적의 종료를 남기게 할지 정한다. |
 | MVP | 사망 | `TESDeathEvent`(`actorDying`, `actorKiller`, `dead`) | 죽은 개체 키, 살해자 키, 고유 여부(`IsUnique()`), 동료 여부 | `dead == true`일 때만 사망으로 기록한다. 살해자가 없으면 원인 미상이다. 같은 개체가 다시 죽으면 "다시 쓰러짐"으로 기록한다. **(v0.5)** 실측: 한 사망에 `dead == false`(죽어 감)와 `dead == true`(약 2초 뒤)가 짝지어 온다. 같은 개체가 네 번 죽은 일이 있었는데, 사망 사이마다 콘솔이 열렸고 콘솔 기록에 `resurrect`가 있어 콘솔로 되살린 것으로 본다(추정). 사망 사이에 콘솔이 열렸으면 결정 E로 처리한다. |
 | MVP | 출혈 | `TESEnterBleedoutEvent`(actor) | 개체 키 | 플레이어와 동료만 기록한다. 원인은 미상이다. 열린 조우가 있으면 "고전" 표시의 근거로 쓴다. |
 | MVP | 레벨, 스킬 | `LevelIncrease::Event`, `SkillIncrease::Event` | 새 레벨, 스킬 ID | 스킬은 low 등급이다. |
