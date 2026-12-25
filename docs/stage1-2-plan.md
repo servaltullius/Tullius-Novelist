@@ -482,7 +482,7 @@ AnimTags=
 | A3 ② | 기록 대상 메뉴 10종 | 8종 | `Loading`·`Map`·`Barter`·`Container`·`Dialogue`·`Console`·`Lockpicking`·`Sleep/Wait` 관측. `Crafting`·`Gift` 미관측 |
 | A3 ② | `Main`·`Loading`·`RaceSex` 전이 | 일부 | `Main`·`Loading`은 메인 메뉴 불러오기와 `coc` 시작으로 확인. `RaceSex`(새 게임)는 미확인 |
 | A3 ③ | 빠른 이동과 `from`, 지도만 닫은 뒤 오염 없음 | 통과(자동) | G6b `from`이 지도를 열 때의 출발지와 일치, G6a 3.2초 지난 출발지는 붙지 않음. 걸어서 움직인 경우는 `CoreTest` `TravelOriginState`로만 확인. 지도에서 직접 누르는 이동과 다른 월드스페이스 이동은 남음(점검표 B) |
-| A3 ④ | `quest.journal` 문장, `quest.instance` `aliasName` | 통과 | "TN autotest journal for doro.", 별칭 `Hero`=`doro`(9.5절) |
+| A3 ④ | `quest.journal` 문장, `quest.instance` `aliasName` | 통과 | `TN autotest journal for <플레이어 이름>.`, 별칭 `Hero`=`<플레이어 이름>`(9.5절) |
 | A3 ④ | `quest.instance` 전역 변수 `editorId` | 미확인 | 0.2.0 기록에서 `globals`에 `editorId`가 있는 줄 0개. 시험 퀘스트에 전역 변수가 없다 |
 | A3 ⑤ | `world.time`·`weather`·`player.state`·플레이어 `equip.snapshot` 재스냅숏 | 통과 | `deltaHours` 2.07, 날씨 순서, 무적·웅크림, 장비 교체 뒤 재스냅숏(9.5절) |
 | A3 ⑤ | 동료 장비 재스냅숏(교체, 언로드 뒤 복귀) | 미확인 | 자동 시험 범위 밖(점검표 C) |

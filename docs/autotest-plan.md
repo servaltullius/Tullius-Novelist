@@ -170,7 +170,7 @@
 
 - 메뉴: Console, MapMenu, ContainerMenu, Lockpicking Menu, Sleep/Wait Menu의 열림·닫힘이 모두 기록된다. 지도를 열면 엔진이 날씨를 `WorldMapWeather`로 잠시 바꿨다 되돌리고, 기록기는 그것도 `weather` 줄로 남긴다.
 - 빠른 이동 순서(AE 1.6.1170): 지도 닫힘 → 로딩 열림 → 도착 `location` → `fastTravel` → 로딩 닫힘 → `cell`. 지도 닫힘 뒤 3.2초에 로딩이 열린 이동은 `from`이 없고, 0.56초에 열린 이동은 `from`이 출발지(화이트런)였다.
-- 저널 보충: `quest.journal` 문장 `TN autotest journal for doro.`, `quest.instance`의 별칭 `Hero`=`doro`.
+- 저널 보충: `quest.journal` 문장 `TN autotest journal for <플레이어 이름>.`, `quest.instance`의 별칭 `Hero`=`<플레이어 이름>`.
 - 외부 사건: 정상 2건, `oversize` gap 1줄, 거부 카운터가 기대값과 같다. 실행 중에 만든 소문자 이름 `tulliusnovelist_event`도 엔진 문자열 풀에서 같은 항목으로 합쳐져 받아졌다.
 - 저장: `saveUs` 1.8µs, `writeUs` 0.2µs.
 - `menu` p99는 34µs(표본 132), 재실행에서 28µs(표본 134)로 1-2a 목표 20µs를 넘었다. 자동 시험은 메뉴를 짧은 간격으로 여러 번 열고 닫는다. 그래서 일반 플레이와 같은 조건은 아니다. 원인은 [stage1-2-plan.md](stage1-2-plan.md) 9.6절에서 쟀다. 지도 열림 때 빠른 이동 출발지 JSON을 만드는 데 약 20µs가 들고, 그것이 p99(표본 130개 안팎에서 두 번째로 큰 값)가 된다.
