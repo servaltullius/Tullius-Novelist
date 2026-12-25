@@ -242,6 +242,8 @@ ItemNoisePlugins=
 AnimTags=
 ```
 
+2026-12-25부터 패키지 INI는 `EffectIgnorePlugins=HeightSizeFix.esp, Smooth Moveset.esp`를 적는다. 값을 적으면 내장 기본값을 대신하므로 기본값도 함께 적는다. 이유와 확인 결과는 [실행 기록](stage1-2b-execution.md#smooth-moveset-효과-거르기-2026-12-25)에 있다.
+
 ---
 
 ## 6. 완료 조건
