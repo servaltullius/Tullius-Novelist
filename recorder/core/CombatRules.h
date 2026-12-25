@@ -3,10 +3,13 @@
 #include "Adapters.h"
 #include "DamageState.h"
 
+#include <algorithm>
 #include <deque>
 #include <set>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace recorder::anim
 {
@@ -102,25 +105,80 @@ namespace recorder::combat
 		bool hiddenInUI{};
 		bool hasName{};
 		bool constantEffect{};
+		bool hostile{};
+		bool raisesValue{ true };
+	};
+
+	// Tells whether some item applies an effect with a positive magnitude. The apply event carries no
+	// magnitude, and the game sends it before it creates the active effect that would.
+	// a_raisesNow(item, effect) reads the item's current magnitudes for the effect.
+	template <class Item>
+	class EffectCarriers
+	{
+	public:
+		template <class RaisesNow>
+		void Add(const void* a_effect, const Item& a_item, const RaisesNow& a_raisesNow)
+		{
+			auto& carriers = _carriers[a_effect];
+			if (carriers.raises) {
+				return;
+			}
+			if (a_raisesNow(a_item, a_effect)) {
+				carriers = { .raises = true };
+			} else {
+				carriers.items.push_back(&a_item);
+			}
+		}
+
+		// Scripts give some effects their magnitude only before they apply them, so the items that did not
+		// raise the value when they were added are read again. An effect that no item carries is undecided
+		// and counts as raising.
+		template <class RaisesNow>
+		bool Raises(const void* a_effect, const RaisesNow& a_raisesNow) const
+		{
+			const auto found = _carriers.find(a_effect);
+			return found == _carriers.end() || found->second.raises ||
+				std::ranges::any_of(found->second.items, [&](const Item* a_item) { return a_raisesNow(*a_item, a_effect); });
+		}
+
+		std::size_t Size() const noexcept { return _carriers.size(); }
+		std::size_t NotRaising() const noexcept
+		{
+			return static_cast<std::size_t>(std::ranges::count_if(_carriers, [](const auto& a_entry) { return !a_entry.second.raises; }));
+		}
+
+	private:
+		struct Carriers
+		{
+			bool raises{};
+			std::vector<const Item*> items{};
+		};
+
+		std::unordered_map<const void*, Carriers> _carriers;
 	};
 
 	std::string_view ClassifyEffect(const EffectTraits& a_effect) noexcept;
-
-	template <class Form, class IsTeammate>
-	std::string_view ClassifyEffectTarget(std::string_view a_classification, const Participants& a_people,
-		Form* a_target, const IsTeammate& a_isTeammate)
-	{
-		if (a_classification == "buff" && !IsPlayerSide(a_people.first, a_people.player, a_target, a_isTeammate)) {
-			return {};
-		}
-		return a_classification;
-	}
 
 	struct EffectDecision
 	{
 		const Adapter* ignored{};
 		std::string_view classification{};
+		bool hostile{};
 	};
+
+	template <class Form, class IsTeammate>
+	std::string_view ClassifyEffectTarget(const EffectDecision& a_decision, const Participants& a_people,
+		Form* a_target, const IsTeammate& a_isTeammate)
+	{
+		if (a_decision.classification != "buff") {
+			return a_decision.classification;
+		}
+		if (!IsPlayerSide(a_people.first, a_people.player, a_target, a_isTeammate)) {
+			return {};
+		}
+		// Paralysis, fear and stagger are Hostile without being Detrimental.
+		return a_decision.hostile ? "detrimental" : "buff";
+	}
 
 	template <class ReadTraits>
 	EffectDecision ClassifyEffectSource(const AdapterTable* a_adapters, const void* a_file, ReadTraits a_readTraits)
@@ -130,7 +188,8 @@ namespace recorder::combat
 				return { .ignored = ignored };
 			}
 		}
-		return { .classification = ClassifyEffect(a_readTraits()) };
+		const EffectTraits traits = a_readTraits();
+		return { .classification = ClassifyEffect(traits), .hostile = traits.hostile };
 	}
 
 	// The sinks serialize access. Bow graph tags carry their capture time.

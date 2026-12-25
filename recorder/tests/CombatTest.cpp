@@ -1,8 +1,12 @@
 #include "CombatRules.h"
 #include "FormCheck.h"
 
+#include <array>
+#include <format>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
+#include <vector>
 
 namespace
 {
@@ -157,6 +161,92 @@ namespace
 			"fallback rejected, established classifications preserved\n";
 	}
 
+	void EffectRestoration()
+	{
+		using Archetype = EffectArchetype;
+		constexpr std::array modifiers{ Archetype::valueModifier, Archetype::peakValueModifier, Archetype::dualValueModifier };
+
+		// Records from the TAKEALOOK load order (2026-12-25), with the lowest and highest magnitude among the
+		// spells, potions, enchantments, scrolls and ingredients that carry each effect.
+		struct Sample
+		{
+			const char* key;
+			Archetype archetype;
+			bool hostile;
+			bool hiddenInUI;
+			std::vector<float> magnitudes;
+			std::string_view expected;
+		};
+		const std::array samples{
+			Sample{ "BerserkerFrenzy.esp:98B", Archetype::valueModifier, false, true, { 0.0f }, "" },
+			Sample{ "EldenSkyrim.esp:90E", Archetype::valueModifier, false, false, { 0.0f }, "" },
+			Sample{ "Left Hand Equipment Overhaul.esp:806", Archetype::peakValueModifier, false, true, { 0.0f }, "" },
+			Sample{ "OSLAroused.esp:836", Archetype::valueModifier, false, false, { 0.0f }, "" },
+			Sample{ "ProjectBroHesThere.esp:800", Archetype::peakValueModifier, true, false, { 1.0f }, "" },
+			Sample{ "NPCs Take Cover.esp:D64", Archetype::peakValueModifier, true, false, { 1.0f }, "" },
+			Sample{ "Ultimate NPC Dodging.esp:808", Archetype::valueModifier, false, true, { -25.0f }, "" },
+			Sample{ "Skyrim.esm:3EB15", Archetype::peakValueModifier, false, false, { 0.96f, 500.0f }, "restore" },
+			Sample{ "Stormcrown.esp:929", Archetype::valueModifier, false, true, { 10.0f }, "restore" },
+			Sample{ "Skyrim.esm:A1A3F", Archetype::peakValueModifier, false, true, { 10.0f, 2600.0f }, "restore" },
+			Sample{ "Skyrim.esm:1CEA4", Archetype::valueModifier, false, false, { 10.0f }, "restore" },
+			Sample{ "Skyrim.esm:1CEA5", Archetype::valueModifier, false, false, { 20.0f, 10000.0f }, "restore" },
+			Sample{ "Skyrim.esm:91F77", Archetype::peakValueModifier, false, true, { 0.0f, 300.0f }, "restore" }
+		};
+		// Every magnitude stands for one item that carries the effect.
+		const auto raisesNow = [](const float& a_magnitude, const void*) { return a_magnitude > 0.0f; };
+		EffectCarriers<float> carriers;
+		for (const auto& sample : samples) {
+			for (const float& magnitude : sample.magnitudes) {
+				carriers.Add(&sample, magnitude, raisesNow);
+			}
+		}
+		Require(carriers.Size() == samples.size() && carriers.NotRaising() == 5, "U2 restore: the load summary counted wrong");
+		for (const auto& sample : samples) {
+			const EffectTraits traits{ .detrimental = false, .archetype = sample.archetype, .primaryResource = true,
+				.hiddenInUI = sample.hiddenInUI, .hasName = true, .hostile = sample.hostile,
+				.raisesValue = carriers.Raises(&sample, raisesNow) };
+			if (ClassifyEffect(traits) != sample.expected) {
+				throw std::runtime_error(std::format("U2 restore: {} was classified as '{}'", sample.key, ClassifyEffect(traits)));
+			}
+		}
+
+		// One positive magnitude among the carriers is enough, in any order. Nothing else is.
+		const std::array<std::pair<std::vector<float>, bool>, 7> cases{ { { {}, true }, { { 0.0f }, false }, { { -25.0f, 0.0f }, false },
+			{ { std::numeric_limits<float>::quiet_NaN() }, false }, { { 0.0f, 0.01f }, true }, { { 0.01f, 0.0f }, true }, { { -1.0f, 2.0f, 0.0f }, true } } };
+		for (const auto& [values, raises] : cases) {
+			EffectCarriers<float> table;
+			for (const float& value : values) {
+				table.Add(&values, value, raisesNow);
+			}
+			Require(table.Raises(&values, raisesNow) == raises, "U2 restore: carriers decided the wrong direction");
+			Require(table.Raises(&table, raisesNow), "U2 restore: an effect no item carries must stay undecided and count as raising");
+		}
+
+		// dse-soulgem-oven.esp:B9F4 is zero in the plugin. Its script sets the magnitude, then adds the spell.
+		std::array<float, 2> scripted{};
+		EffectCarriers<float> late;
+		for (const float& magnitude : scripted) {
+			late.Add(&scripted, magnitude, raisesNow);
+		}
+		for (const float magnitude : { 0.0f, 12.5f, -3.0f, 0.01f, 0.0f }) {
+			scripted.back() = magnitude;
+			Require(late.Raises(&scripted, raisesNow) == (magnitude > 0.0f), "U2 restore: a magnitude set after the load was not followed");
+		}
+
+		// Whatever else is set, a health, magicka or stamina modifier is a restore or nothing. It never becomes a buff.
+		for (unsigned bits = 0; bits < 64; ++bits) {
+			const auto bit = [bits](unsigned a_index) { return (bits >> a_index & 1) != 0; };
+			for (const auto modifier : modifiers) {
+				const EffectTraits traits{ .detrimental = bit(0), .archetype = modifier, .primaryResource = true, .hiddenInUI = bit(1),
+					.hasName = bit(2), .constantEffect = bit(3), .hostile = bit(4), .raisesValue = bit(5) };
+				const std::string_view expected = traits.detrimental ? "detrimental" :
+					!traits.hostile && traits.raisesValue ? "restore" : "";
+				Require(ClassifyEffect(traits) == expected, "U2 restore: a trait outside direction and hostility changed the result");
+			}
+		}
+		std::cout << "U2 effect restore: zero, negative and hostile resource changes rejected, potion, spell, shout, werewolf and scripted magnitudes kept\n";
+	}
+
 	void EffectBuffEligibility()
 	{
 		struct Actor { bool teammate; };
@@ -164,7 +254,8 @@ namespace
 		const auto isTeammate = [](const Actor* a_actor) { return a_actor->teammate; };
 		const auto classify = [&](const EffectTraits& a_effect, const Actor* a_target) {
 			const Participants people{ a_target, &player, &player, { false, true } };
-			return ClassifyEffectTarget(ClassifyEffect(a_effect), people, a_target, isTeammate);
+			const auto decision = ClassifyEffectSource(nullptr, nullptr, [&] { return a_effect; });
+			return ClassifyEffectTarget(decision, people, a_target, isTeammate);
 		};
 		EffectTraits effect{ .detrimental = false, .archetype = EffectArchetype::valueModifier,
 			.primaryResource = false, .hasName = true };
@@ -174,6 +265,12 @@ namespace
 			"U2 buff target: player casting on an enemy must not record a buff");
 		follower.teammate = false;
 		Require(classify(effect, &follower).empty(), "U2 buff target: a former follower must not count as player side");
+		follower.teammate = true;
+		effect.hostile = true;
+		Require(classify(effect, &player) == "detrimental" && classify(effect, &follower) == "detrimental",
+			"U2 buff hostility: paralysis on the player's side must not be a buff");
+		Require(classify(effect, &enemy).empty(), "U2 buff hostility: a hostile effect on an enemy must stay unrecorded");
+		effect.hostile = false;
 		effect.constantEffect = true;
 		Require(classify(effect, &player).empty(), "U2 buff casting type: constant effects must not record a buff");
 		effect.detrimental = true;
@@ -345,6 +442,7 @@ void TestCombat()
 {
 	ParryAndBow();
 	AdaptersAndEffects();
+	EffectRestoration();
 	EffectBuffEligibility();
 	EffectRepeats();
 	CheckedCombatFields();

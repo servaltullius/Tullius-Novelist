@@ -407,6 +407,7 @@ namespace recorder::plugin
 		// larger reserve would drop events sooner than growing the body does.
 		constexpr std::size_t kCombatBodyBytes = 240;
 		auto& g_parryDetails = *new std::unordered_map<RE::FormID, combat::ParryDetails>;
+		auto& g_effectCarriers = *new combat::EffectCarriers<RE::MagicItem>;
 
 		combat::Participants CombatCandidates(const void* a_first, const void* a_second = nullptr)
 		{
@@ -442,6 +443,35 @@ namespace recorder::plugin
 						if (const auto details = combat::ParseParryEditorId(id)) {
 							g_parryDetails.emplace(form->GetFormID(), *details);
 						}
+					}
+				}
+			}
+		}
+
+		bool ChangesResource(const RE::EffectSetting& a_effect)
+		{
+			const auto value = a_effect.data.primaryAV;
+			return value == RE::ActorValue::kHealth || value == RE::ActorValue::kMagicka || value == RE::ActorValue::kStamina;
+		}
+
+		bool RaisesNow(const RE::MagicItem& a_item, const void* a_effect)
+		{
+			return std::ranges::any_of(a_item.effects, [a_effect](const RE::Effect* a_entry) {
+				return a_entry && a_entry->baseEffect == a_effect && a_entry->GetMagnitude() > 0.0f;
+			});
+		}
+
+		template <class Item>
+		void AddCarriers(RE::TESDataHandler& a_data)
+		{
+			for (const auto* item : a_data.GetFormArray<Item>()) {
+				if (!item) {
+					continue;
+				}
+				for (const auto* effect : item->effects) {
+					const auto* base = effect ? effect->baseEffect : nullptr;
+					if (base && ChangesResource(*base) && !base->IsDetrimental()) {
+						g_effectCarriers.Add(base, *item, RaisesNow);
 					}
 				}
 			}
@@ -664,16 +694,17 @@ namespace recorder::plugin
 			static_assert(static_cast<Archetype>(GameArchetype::kVampireLord) == Archetype::vampireLord);
 			static_assert(static_cast<Archetype>(GameArchetype::kEtherealize) == Archetype::etherealize);
 			const auto decision = combat::ClassifyEffectSource(a_recorder.Adapters(), effect->GetFile(0), [effect] {
-				const auto primary = effect->data.primaryAV;
+				const bool resource = ChangesResource(*effect);
 				using Flag = RE::EffectSetting::EffectSettingData::Flag;
 				return combat::EffectTraits{
 					.detrimental = effect->IsDetrimental(),
 					.archetype = static_cast<Archetype>(effect->GetArchetype()),
-					.primaryResource = primary == RE::ActorValue::kHealth || primary == RE::ActorValue::kMagicka ||
-						primary == RE::ActorValue::kStamina,
+					.primaryResource = resource,
 					.hiddenInUI = effect->data.flags.any(Flag::kHideInUI),
 					.hasName = !effect->fullName.empty(),
-					.constantEffect = effect->data.castingType == RE::MagicSystem::CastingType::kConstantEffect
+					.constantEffect = effect->data.castingType == RE::MagicSystem::CastingType::kConstantEffect,
+					.hostile = effect->IsHostile(),
+					.raisesValue = !resource || g_effectCarriers.Raises(effect, RaisesNow)
 				};
 			});
 			if (decision.ignored) {
@@ -687,7 +718,7 @@ namespace recorder::plugin
 			if (!forms) {
 				return;
 			}
-			const auto classification = combat::ClassifyEffectTarget(decision.classification, people, forms->first, CombatTeammate);
+			const auto classification = combat::ClassifyEffectTarget(decision, people, forms->first, CombatTeammate);
 			if (classification.empty()) {
 				return;
 			}
@@ -1314,6 +1345,19 @@ namespace recorder::plugin
 			PollScene(a_recorder, a_player, a_observed, teammates);
 		}
 		damage::Poll(a_recorder, a_player, a_observed, teammates);
+	}
+
+	std::string LoadEffectCarriers()
+	{
+		if (auto* data = RE::TESDataHandler::GetSingleton()) {
+			AddCarriers<RE::SpellItem>(*data);
+			AddCarriers<RE::AlchemyItem>(*data);
+			AddCarriers<RE::EnchantmentItem>(*data);
+			AddCarriers<RE::ScrollItem>(*data);
+			AddCarriers<RE::IngredientItem>(*data);
+		}
+		return std::format("Beneficial health, magicka and stamina effects {}, not raising at load {}", g_effectCarriers.Size(),
+			g_effectCarriers.NotRaising());
 	}
 
 	void RegisterEvents()
