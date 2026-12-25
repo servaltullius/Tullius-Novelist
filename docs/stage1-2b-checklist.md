@@ -1,6 +1,6 @@
 # 1-2b 기록기 실기 점검표
 
-- 대상: `TulliusNovelist` 0.3.0(브랜치 `stage1/1-2b`, U0~U4 커밋 `3bc968e`와 2026-12-22 [연속 피해 묶기 수정](stage1-2b-execution.md#u1-수정-연속-피해-묶기-2026-12-22), 2026-12-23 [`effect` 비용 줄이기](stage1-2b-execution.md#v2-effect-비용-줄이기와-재판정-2026-12-23)). 설치된 DLL은 `77BF40E6`이다. 정식판 DLL을 MO2의 `TulliusNovelist-0.2.0` 모드 폴더에 넣어 쓴다(지휘 세션이 넣고 해시를 적어 둔다).
+- 대상: `TulliusNovelist` 0.3.0(브랜치 `stage1/1-2b`, U0~U4 커밋 `3bc968e`와 2026-12-22 [연속 피해 묶기 수정](stage1-2b-execution.md#u1-수정-연속-피해-묶기-2026-12-22), 2026-12-23 [`effect` 비용 줄이기](stage1-2b-execution.md#v2-effect-비용-줄이기와-재판정-2026-12-23), 2026-12-25 [`restore` 분류 규칙](stage1-2b-execution.md#restore-분류-규칙-2026-12-25)). 설치된 DLL은 `1F2078C4`다. 정식판 DLL을 MO2의 `TulliusNovelist-0.2.0` 모드 폴더에 넣어 쓴다(지휘 세션이 넣고 해시를 적어 둔다).
 - 걸리는 시간: A~D의 항목은 모두 자동 시험으로 한 번 이상 확인했으므로 꼭 해야 하는 것은 없다. 직접 다시 확인하고 싶을 때 쓴다. 전부 하면 30~45분(추정)이다.
 - 목적: [stage1-2-plan.md](stage1-2-plan.md) 6.2절 B2의 행동을 사람이 한 번에 확인한다. 자동 시험이 만들지 못한 장면은 해당 항목에 적었다(A-4 내 무기가 떨어지는 무장 해제, B-4 독 확인창의 취소, C-1 마우스로 맞추는 자물쇠, C-2 소매치기 실패, C-4 싸우던 적에게 다시 들킴). 자동 시험으로 확인한 것은 [stage1-2b-execution.md](stage1-2b-execution.md)의 U1~U4 절과 V1 절에 있다.
 - 결과는 `tools/report_stage12b.py`가 항목별로 통과·미관측·이상·판정 불가로 보여 준다(맨 아래 "결과 보기").
