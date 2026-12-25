@@ -59,7 +59,9 @@ namespace recorder::combat
 		case EffectArchetype::peakValueModifier:
 		case EffectArchetype::dualValueModifier:
 			if (a_effect.primaryResource) {
-				return "restore";
+				// Mods run visuals and scripts through health changes of zero, or through a nominal one on an
+				// attack spell. Those are neither recovery nor a buff.
+				return a_effect.raisesValue && !a_effect.hostile ? "restore" : "";
 			}
 			break;
 		case EffectArchetype::invisibility:

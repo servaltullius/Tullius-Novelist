@@ -327,6 +327,7 @@ namespace recorder::plugin
 				case Message::kDataLoaded:
 					if (!g_dataLoaded.load()) {
 						InitializeAdapters(*recorder);
+						Log(g_startupLog, LoadEffectCarriers());
 						RegisterEvents();
 						g_dataLoaded.store(true);
 					}
