@@ -164,7 +164,7 @@
 | `action` | `SKSE::ActionEvent` | `detail` | 플레이어·동료만, 공격·시전·활 관련 타입(`kWeaponSwing`, `kSpellCast`, `kSpellFire`, `kVoiceCast`, `kVoiceFire`, `kBowDraw`, `kBowRelease`, `kBeginDraw`)만. |
 | `spell.cast` | `TESSpellCastEvent` | `detail` | 플레이어·동료만. `caster`, `spell`. |
 | `shout` | `ShoutAttack::Event` | `normal` | `shout` (플레이어 외침). |
-| `effect` | `TESMagicEffectApplyEvent` | `detail` | **첫머리에서 강하게 거름**: `target` 또는 `caster`가 플레이어/동료인 경우에만 `TESForm::LookupByID<RE::EffectSetting>(e.magicEffect)` 조회 → INI `[Adapters] EffectIgnorePlugins`(기본 `HeightSizeFix`) 소속이면 즉시 무시 → (a) `EffectSetting::IsDetrimental()`이거나 (b) 회복·축복·변신·은신 등 허용 아키타입/어댑터 목록(예: Archon 축복)일 때만 기록. |
+| `effect` | `TESMagicEffectApplyEvent` | `detail` | **첫머리에서 강하게 거름**: `target` 또는 `caster`가 플레이어/동료인 경우에만 `TESForm::LookupByID<RE::EffectSetting>(e.magicEffect)` 조회 → INI `[Adapters] EffectIgnorePlugins`(기본 `HeightSizeFix`) 소속이면 즉시 무시 → (a) `EffectSetting::IsDetrimental()`이거나 (b) 회복·축복·변신·은신 등 허용 아키타입/어댑터 목록(예: Archon 축복)일 때만 기록. 회복은 체력·매지카·지구력을 실제로 올리는 효과만 센다. 축복 조건을 채우지만 `Hostile`인 효과(마비 등)는 플레이어나 동료가 받을 때 해로운 효과로 적는다([규칙과 근거](stage1-2b-execution.md#restore-분류-규칙-2026-12-25)). |
 | `soul.trap` | `SoulsTrapped::Event` | `normal` | `trapper`, `target` (`Checked` 검증 필수). |
 
 ### 3.3 애니메이션 그래프 (플레이어 + 전투 중 적 ≤32명)
