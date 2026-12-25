@@ -410,7 +410,7 @@
     - `effect`의 `werewolf`와 `vampireLord`는 효과가 걸렸다는 뜻이고, 종족이 바뀌었다는 뜻은 아니다. 다음 실행(`b0112ccf`)에서 야수 형태를 두 번 썼는데, 두 번째에는 `werewolf` 줄(`seq` 1052)이 나오고도 30초 동안 종족이 그대로였다. 앞 변신에서 39초 뒤였고 `Growl - Werebeasts of Skyrim.esp`가 이 능력에 재사용 대기시간 설명을 붙여 두었지만, 대기시간 때문인지는 확인하지 않았다.
     - 변신과 복귀를 알리는 전용 사건은 없다. 두 실행에서 종족이 실제로 바뀐 변신 다섯 번에는 변신용 방어구가 플레이어에게 들어오는 `item` 줄이, 복귀 다섯 번에는 나가는 `item` 줄이 모두 있었다(늑대인간 `Skyrim.esm:F6002`, 흡혈귀 군주 `Dawnguard.esm:11A84`). 종족이 바뀌지 않은 한 번에는 없었다. 다른 모드 구성에서도 그런지는 보지 않았다.
     - 종족이 바뀔 때마다 게임이 상시 효과를 다시 걸어 `effect`가 14~31줄 나온다.
-    - `effect` 334줄 중 153줄은 `Smooth Moveset.esp`의 `combat loop off` 같은 내부 처리용 효과 여섯 종이고 `restore`로 나온다. 레코드가 체력을 고치는 해롭지 않은 효과(`PeakValueModifier`, `Health`)라 규칙대로 분류된 것이지만 실제 회복이 아니다. 여섯 종 모두 `HideInUI`가 켜져 있다(로드 순서의 승자 레코드, `effects1\records.jsonl`). 이 플래그로 거르면 에테르화 외침에 딸린 `체력 회복`(`Stormcrown.esp:929`)과 늑대인간의 `체력 강화`(`Skyrim.esm:A1A3F`)도 빠진다. 플러그인 이름으로 거르려면 INI에 `EffectIgnorePlugins=HeightSizeFix.esp, Smooth Moveset.esp`처럼 적는다. 값을 적으면 기본값을 대신하므로 `HeightSizeFix.esp`도 함께 적어야 한다. 아직 바꾸지 않았다.
+    - `effect` 334줄 중 153줄은 `Smooth Moveset.esp`의 `combat loop off` 같은 내부 처리용 효과 여섯 종이고 `restore`로 나온다. 레코드가 체력을 고치는 해롭지 않은 효과(`PeakValueModifier`, `Health`)라 규칙대로 분류된 것이지만 실제 회복이 아니다. 여섯 종 모두 `HideInUI`가 켜져 있다(로드 순서의 승자 레코드, `effects1\records.jsonl`). 이 플래그로 거르면 에테르화 외침에 딸린 `체력 회복`(`Stormcrown.esp:929`)과 늑대인간의 `체력 강화`(`Skyrim.esm:A1A3F`)도 빠진다. 플러그인 이름으로 거르려면 INI에 `EffectIgnorePlugins=HeightSizeFix.esp, Smooth Moveset.esp`처럼 적는다. 값을 적으면 기본값을 대신하므로 `HeightSizeFix.esp`도 함께 적어야 한다. 같은 날 [INI를 바꾸고 게임에서 확인했다](#smooth-moveset-효과-거르기-2026-12-25).
     - 원본은 `G:\skyrim-build\TulliusNovelist\adapters\effects1`에 있다(`results.json`, `cmd`에 보낸 명령과 출력, `report-store.md`).
   - 영혼 포획과 추적 상한 자동 확인(12-25 09:26~09:36 KST, 같은 DLL, `QASmoke`, 측정). 두 항목은 V1의 근거가 12-11 측정판 결과뿐이어서 지금 DLL에서 다시 봤다. 실행은 `20261225-002604-b0112ccf…`이다. 판정 도구는 통과 35, 이상 0이다. 누락·새 세이브·크래시는 0이고, 끄기 직전 상태 파일의 `hits`는 `HeightSizeFix`를 뺀 전 행에서 줄 수와 같다.
     - `soul.trap`: 영혼 포획 주문(`Skyrim.esm:4DBA4`)을 공격 키로 드라우그에게 걸고, 체력을 1로 낮춘 뒤 검으로 죽였다. 두 번 모두 `soul.trap`이 한 줄 나왔고 시전자는 플레이어, 대상은 같은 때 `kill`에 적힌 드라우그다. 게임의 `Souls Trapped`도 0→1→2로 올랐다. `kill` 뒤 97ms와 29ms에 나왔다.
@@ -625,7 +625,7 @@
 - 설치: 2026-12-23 23:09 KST에 MO2 `TulliusNovelist-0.2.0` 폴더의 DLL을 `FF35652D`에서 `77BF40E6`(커밋 `eff725a`)으로 바꿨다. INI와 언어 파일은 새 패키지와 같아 그대로 뒀다. 되돌릴 DLL은 `G:\skyrim-build\TulliusNovelist\menutrace\backup-FF35652D`에 있다.
 - 설치본 게임 확인(23:32~23:39, 세이브 `TN_autotest_base`, 저장 안 함): 드라우그 6명과 50초, 화염 드래곤 브레스 36초를 겪고, 전투 중에 세이브를 불러온 뒤 `qqq`로 정상 종료했다. 새 크래시 파일은 없다. 로그에 오류와 경고가 없고, 사건 1,216건의 번호가 끊기지 않았으며 `gap`도 0건이다. 판정 도구의 이상은 0건이고, 개체 54개 가운데 이름이 둘 이상으로 적힌 것은 없다. 저장소 전체의 `check_store.py`도 exit 0이다. 자료는 `menutrace\results20-release-smoke`에 있다.
   - 전투 중 불러오기 뒤 4분 안에 플레이어가 들어오지 않았다. 기록기와 무관하고, 이 세이브가 요구하는 플러그인 셋이 지금 켜져 있지 않아서 생긴 일이다([원인](#게임-중-불러오기가-메인-메뉴로-가는-원인-2026-12-24)).
-- **V1·V3 판정의 시작 시각은 `--since 2026-12-23T14:40:00Z`(23:40 KST)다.** 설치 뒤 확인용 실행까지 제외한 시각이다.
+- **V1 판정의 시작 시각은 `--since 2026-12-23T14:40:00Z`(23:40 KST)다.** 설치 뒤 확인용 실행까지 제외한 시각이다. V3는 INI를 바꾼 뒤인 `--since 2026-12-25T02:00:00Z`(12-25 11:00 KST)부터 센다.
 
 ### 게임 중 불러오기가 메인 메뉴로 가는 원인 (2026-12-24)
 
@@ -659,9 +659,21 @@
 - 확인하지 못한 것: 퀵로드와 사망 뒤 불러오기는 게임에서 시험하지 않았다. 최근 세이브를 불러오는 엔진 함수(ID 35766)도 같은 본체로 들어가고 경고 설정을 같은 방식으로 읽으므로 같은 결과로 추론하지만, 두 경우가 이 함수를 쓰는지는 확인하지 않았다. 12-22 23:35와 12-23 00:41에 같은 저장 지점의 `doro` 세이브가 3초와 13초 만에 다시 불러와진 기록은 당시의 플러그인 구성과 호출 방식을 몰라 설명하지 못했다.
 - 자료: `G:\skyrim-build\TulliusNovelist\loadtest`의 `on`·`off`·`force`(`results.json`, `trace.jsonl`)와 실험 스크립트 `load_ab.py`. 세 프로세스 모두 세이브 파일이 늘거나 줄지 않았고 크래시 파일도 없다. DLL은 `77BF40E6`으로 되돌린 것을 확인했다. `on`과 `force`가 남긴 실행 14개는 V3의 `--since` 뒤에 있으므로 사용자 플레이로 세지 않는다.
 
+### Smooth Moveset 효과 거르기 (2026-12-25)
+
+- 결정: 사용자가 `Smooth Moveset.esp`의 내부 효과를 기록에서 거르기로 했다. INI의 `EffectIgnorePlugins`를 `HeightSizeFix.esp, Smooth Moveset.esp`로 바꿨다. DLL은 `77BF40E6` 그대로다.
+- 잃는 기록이 없다고 본 근거: 이 플러그인의 `MGEF` 19종은 모두 `HideInUI`이고, 이를 쓰는 이 플러그인의 `SPEL` 19개는 모두 세기가 0이다(houseCARL로 조회). 다른 플러그인이 이 효과를 쓰는지는 조회하지 않았다. 기록에 나온 것은 체력 수정자인 여섯 종이다.
+- 설치(12-25 10:11 KST): MO2 잠금을 잡고 게임이 꺼진 상태에서 `TulliusNovelist.ini`만 바꿨다(SHA-256 앞자리 `373289BE` → `B9253020`). `TulliusNovelist-0.3.0.zip`도 INI만 바꿔 다시 묶었다. 이전 INI와 zip은 `G:\skyrim-build\TulliusNovelist\menutrace\backup-ini-373289BE`에 있다.
+- 게임 확인(측정, `20261225-015346-45b0b8a9…`, `QASmoke`): 걷고 멈추기 일곱 번, 검 휘두르기 다섯 번, 드라우그 한 명과의 전투를 했다. 그동안 게임의 `HasMagicEffect`로 여섯 종 가운데 `start off`를 뺀 다섯 종이 플레이어에게 걸린 것을 봤다. `health.json`의 `hits`는 `Smooth Moveset.esp` 140, `HeightSizeFix.esp` 1,410으로 늘었고 두 플러그인의 `effect` 줄은 0건이다. 같은 실행에서 마신 체력 물약은 `restore` 한 줄로 남았다. 판정 도구의 `effect.ignore`는 2/2로 통과했고 이상은 0이다. 누락·새 세이브·크래시도 0이다.
+- 줄어드는 양: 12-23 23:40 KST부터 INI를 바꾸기 전까지의 실행 172개에서 이 플러그인의 줄은 6,246건이다. `restore` 8,556건의 73%지만 전체 용량(87.5MB)의 2.4%라서, 용량보다 `restore`의 뜻을 바로잡는 효과가 크다.
+- V2 성능은 이 INI로 다시 재지 않았다. 늘어난 일은 효과마다 플러그인 포인터를 한 번 더 비교하는 것뿐이고(`AdapterTable::FindLoadedPlugin`), 걸러진 효과는 분류와 줄 쓰기를 건너뛴다. 그래서 판정이 바뀌지 않는다고 추론한다.
+- 남은 문제: 실제 회복이 아닌 `restore`는 다른 모드에서도 나온다. 레코드의 세기를 보면 `BerserkerFrenzy.esp`의 `십자베기 1타 참격`과 `EldenSkyrim.esp`의 `타격 먼지`는 0이다. `ProjectBroHesThere.esp`의 `Alert Effect`(1,106줄)는 `Hostile`이 켜진 세기 1이고, `Ultimate NPC Dodging.esp`의 `Stamina Cost`(201줄)는 -25라 오히려 소모다. `ClassifyEffect`가 세기와 `Hostile`을 보지 않고 `Detrimental`이 꺼진 체력·매지카·지구력 수정자를 모두 `restore`로 부르기 때문이다. 플러그인마다 거르면 `ProjectBroHesThere.esp`의 다른 효과도 함께 빠지므로 DLL의 분류 규칙을 고쳐야 한다. 이번에는 고치지 않았다.
+- 실패한 시험: 첫 시도(10:12)는 메인 메뉴에 가기 전에 `CommunityShaders.dll+00FD102`(`ShaderCache.cpp:2677`, 셰이더 컴파일 스레드)에서 크래시했다. 콜스택에 기록기는 없고, 12-23부터 남은 크래시 보고서 가운데 이 지점은 처음이다. 원인은 조사하지 않았다. 같은 구성으로 다시 띄우니 나지 않았다. 시험 스크립트는 게임이 사라진 뒤에도 메뉴를 10분 기다렸고, 이제 바로 끝난다.
+- 원본은 `G:\skyrim-build\TulliusNovelist\adapters\ignore1`(크래시)과 `ignore2`(`results.json`, `cmd`, `health-0-live.json`, `report-store.md`)에 있다. 줄 수는 `adapters\scripts\effect_share.py`로 셌다.
+
 ## V3 B4 안정성과 B3 용량
 
-- [ ] 사람이 TAKEALOOK에서 누적 4시간 이상 평소처럼 플레이한다. 1-2b의 모든 필터(DoT 묶기, 효과 무시, 애니메이션 태그 필터, `detail` 예산)가 켜진 정식 0.3.0으로 한다. 2026-12-23에 설치한 `77BF40E6`으로 하고, 2026-12-23 23:40 KST 뒤에 시작한 실행만 쓴다(`--since 2026-12-23T14:40:00Z`).
+- [ ] 사람이 TAKEALOOK에서 누적 4시간 이상 평소처럼 플레이한다. 1-2b의 모든 필터(DoT 묶기, 효과 무시, 애니메이션 태그 필터, `detail` 예산)가 켜진 정식 0.3.0으로 한다. 2026-12-23에 설치한 `77BF40E6`과 2026-12-25에 바꾼 INI(`B9253020`)로 하고, 2026-12-25 11:00 KST 뒤에 시작한 실행만 쓴다(`--since 2026-12-25T02:00:00Z`). 그 전의 실행에는 거르지 않은 `Smooth Moveset.esp` 줄이 섞여 용량이 달라진다. 옮기기 전 시작 시각(12-23 23:40) 뒤에는 이어진 플레이로 볼 만큼 긴 실행이 없었다. 문서에 시험으로 적지 않은 실행 가운데 가장 긴 것이 12.5분이다.
 - [ ] 사람이 플레이한 실행만 고른다. 이 세션의 측정과 다른 세션의 시험 게임도 같은 저장소에 기록을 남긴다. 2026-12-22 17:29부터 다음 날 23:40까지 그런 짧은 실행이 163개(8.8시간, 38.2MB) 쌓였고 가장 긴 것이 14.7분이다. `--since`만으로는 걸러지지 않으므로 사용자가 알려 준 플레이 시작·종료 시각에 맞는 실행을 `--run`으로 지정하고, 플레이 시간과 용량도 그 실행만 더한다.
 - [ ] 저장 지점 목록은 기록기 기록과 별도로 만든다. 플레이 구간에 생긴 `.ess`·`.skse`를 모두 모으고, co-save의 `TNVL` 레코드에서 `RUN:CUTOFF`를 읽어(도구가 없으면 만든다) 저장 지점마다 `check_store.py --point`를 돌린다. 저장은 했는데 기록기 저장 줄이 없는 경우(`WriteRecord` 실패)도 이 목록에서 드러난다.
 - [ ] 판정: 모든 저장 지점에서 `rc=1`·`rc=2` 0건, 인수 없는 `check_store.py` exit 0. `budget` 접기는 이 구간의 고유 건수로 센다(여러 세이브의 `folded`를 더하지 않는다).
