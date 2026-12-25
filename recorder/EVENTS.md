@@ -234,6 +234,11 @@ recorded `saveUs` exceeds 1,000 microseconds.
 ## Hooks and adapters
 
 Missing or blank values use the built-in defaults. Lists are comma-separated.
+A value replaces the defaults of its key, so a list must repeat every default
+entry that should stay. The packaged INI sets `EffectIgnorePlugins` to
+`HeightSizeFix.esp, Smooth Moveset.esp`. `Smooth Moveset.esp` switches
+animations with zero-magnitude health effects, which would otherwise be
+recorded as `restore`.
 The parser trims surrounding whitespace and skips empty list entries. For
 invalid values or entries, the log identifies the key and the reason. Logged
 values use at most 64 input bytes, with the original byte count after a
